@@ -2,6 +2,8 @@
 
 from dataclasses import dataclass, field
 
+from torch import Tensor
+
 from mjlab.rl import MjlabOnPolicyRunner, RslRlBaseRunnerCfg, RslRlPpoAlgorithmCfg
 
 from .mdp import motion
@@ -41,6 +43,23 @@ class ScaleTrackRunnerCfg(RslRlBaseRunnerCfg):
   )
 
 
+def import_scalebfm_network(
+  weights: dict[str, Tensor], network: str
+) -> dict[str, Tensor]:
+  """Convert a legacy ScaleBFM transformer state to ScaleTrackModel keys."""
+  prefix = network + "."
+  state = {
+    "mlp." + key.removeprefix(prefix): value
+    for key, value in weights.items()
+    if key.startswith(prefix)
+  }
+  for suffix in ("weight", "bias"):
+    state["mlp.task_projection." + suffix] = weights[
+      f"{network}_task_embedder.task_projection.{suffix}"
+    ]
+  return state
+
+
 class ScaleTrackRunner(MjlabOnPolicyRunner):
   def learn(
     self, num_learning_iterations: int, init_at_random_ep_len: bool = False
@@ -54,16 +73,7 @@ class ScaleTrackRunner(MjlabOnPolicyRunner):
     if "model_state_dict" in loaded_dict:
       weights = loaded_dict.pop("model_state_dict")
       for network in ("actor", "critic"):
-        state = {
-          "mlp." + key.removeprefix(network + "."): value
-          for key, value in weights.items()
-          if key.startswith(network + ".")
-        }
-        for suffix in ("weight", "bias"):
-          state["mlp.task_projection." + suffix] = weights[
-            f"{network}_task_embedder.task_projection.{suffix}"
-          ]
-        loaded_dict[network + "_state_dict"] = state
+        loaded_dict[network + "_state_dict"] = import_scalebfm_network(weights, network)
       loaded_dict["actor_state_dict"]["distribution.std_param"] = weights["std"]
       # ScaleBFM trains with two optimizers. Its weights can initialize native PPO.
       if load_cfg is None:

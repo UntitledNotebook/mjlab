@@ -18,7 +18,11 @@ def configure_torch_backends(allow_tf32: bool = True, deterministic: bool = Fals
     See https://pytorch.org/docs/stable/notes/cuda.html#tf32-on-ampere for details.
   """
   torch_version = parse(torch.__version__.split("+")[0])  # Handle e.g., "2.9.0+cu118".
-  if torch_version >= parse("2.9.0"):
+  if torch_version == parse("2.9.0"):
+    # Inductor's matmul padding pass still queries the legacy TF32 getter.
+    torch.set_float32_matmul_precision("high" if allow_tf32 else "highest")
+    torch.backends.cudnn.fp32_precision = "tf32" if allow_tf32 else "ieee"  # type: ignore
+  elif torch_version > parse("2.9.0"):
     _configure_29(allow_tf32)
   else:
     _configure_pre29(allow_tf32)

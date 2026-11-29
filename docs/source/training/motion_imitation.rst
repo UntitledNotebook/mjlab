@@ -121,3 +121,70 @@ and tracking errors on all three example clips, run
 .. code-block:: bash
 
    SCALETRACK_ROOT="$S" uv run pytest -s tests/test_scaletrack.py -k xl_checkpoint
+
+.. _pulse:
+
+PULSE distillation
+------------------
+
+PULSE learns a motion latent space from a frozen ScaleTrack teacher. The student
+uses the same humanoid transformer and observation groups as the teacher to
+predict a latent distribution from proprioception, action history, and reference
+motion. A latent sample and the proprioceptive history drive the decoder. The
+learned prior also takes the proprioceptive history as input. See the
+`PULSE paper <https://arxiv.org/abs/2310.04582>`_.
+
+The student drives the simulation and the teacher labels each visited state with
+its mean joint action. Every rollout is followed by a supervised update with
+squared action error, KL divergence to the learned prior, and a smoothness loss
+on neighboring posterior means within each episode. The KL weight anneals with
+the number of collected transitions. Motion sampling uses the ScaleTrack
+manifest weights. Adjust them in the manifest to emphasize particular clips.
+
+.. code-block:: bash
+
+   uv run -m mjlab.scripts.train_pulse \
+       --teacher-checkpoint /path/to/scaletrack/model_22200.pt \
+       --motion-file /path/to/motions.yaml \
+       --device cuda:0
+
+PULSE uses FP32 short-sequence attention and compiles the CUDA minibatch loss.
+The first update includes compilation. Set ``--model.short-attention False``
+to select the original attention path or ``--runner.compile-update False`` to
+run updates eagerly.
+
+To launch one worker per GPU, use ``torchrun``.
+
+.. code-block:: bash
+
+   uv run torchrun --standalone --nproc-per-node=2 --module mjlab.scripts.train_pulse \
+       --teacher-checkpoint /path/to/scaletrack/model_22200.pt \
+       --motion-file /path/to/motions.yaml
+
+Each worker has its own environments, motion pool, and seed. The environment
+count and minibatch size are per GPU. The KL schedule counts transitions from
+all GPUs, and rank zero writes the logs and checkpoints.
+
+Use ``--num-envs``, ``--runner.num-steps-per-env``, and ``--runner.batch-size``
+to set the rollout and update sizes. ``--pool-size-mib`` controls how much of a
+large motion library is resident on the device at a time. Each run writes
+TensorBoard logs, numbered training checkpoints, and ``motor.pt`` under
+``logs/pulse``. To resume training, pass the numbered checkpoint with ``--resume``,
+use the same model options, and set ``--runner.max-iterations`` to the desired
+total update count. Simulation starts with a fresh reset at resume.
+
+For downstream control, ``load_motor`` loads the frozen prior and decoder from
+``motor.pt``. Pass the ScaleTrack ``actor`` observation history (three frames of
+projected gravity, angular velocity, joint positions, and joint velocities in
+ScaleTrack order and scale) and the downstream policy's latent residual. The
+motor adds the residual to the prior mean and returns the 29 joint actions in
+ScaleTrack order.
+
+.. code-block:: python
+
+   from pathlib import Path
+
+   from mjlab.tasks.pulse.model import load_motor
+
+   motor = load_motor(Path("/path/to/motor.pt"), device="cuda:0")
+   actions = motor(proprioception, latent_residual)

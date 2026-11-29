@@ -11,6 +11,10 @@ Added
 - Added the ScaleTrack G1 task with direct playback of ScaleBFM's pretrained XL
   checkpoint and its 50 Hz motion files. See :ref:`scaletrack`.
 - Added per-clip training weights to ScaleTrack motion YAML files.
+- Added :ref:`PULSE distillation <pulse>` for ScaleTrack G1, with a reusable
+  proprioceptive latent prior and action decoder.
+- Added FP32 short attention, compiled CUDA updates, and multi-GPU launch
+  support for PULSE training.
 
 Fixed
 ^^^^^
