@@ -1,8 +1,10 @@
 """Online action distillation from fresh student rollouts."""
 
+from collections import defaultdict, deque
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from statistics import mean
 from time import perf_counter
 from typing import Protocol, cast
 
@@ -47,7 +49,7 @@ class PulseRunnerCfg:
 
 
 class PulseEnv(Protocol):
-  """A vector environment returning post-reset observations for done instances."""
+  """A vector environment returning post-reset observations and extras['log']."""
 
   def step(self, action: torch.Tensor) -> VecEnvStepReturn: ...
 
@@ -216,6 +218,8 @@ class PulseRunner:
     self._has_previous = torch.zeros(
       self.num_envs, device=self.device, dtype=torch.bool
     )
+    self._episode_lengths = torch.zeros_like(self._has_previous, dtype=torch.long)
+    self._recent_episode_lengths: deque[int] = deque(maxlen=100)
 
   @property
   def kl_weight(self) -> float:
@@ -226,19 +230,41 @@ class PulseRunner:
     return cfg.kl_start + min(1.0, max(0.0, fraction)) * (cfg.kl_end - cfg.kl_start)
 
   @torch.no_grad()
-  def collect_rollout(self) -> None:
+  def collect_rollout(self) -> dict[str, float]:
     self.model.eval()
     self.rollout_observations[0] = self.rollout_observations[-1]
+    # Match ScaleTrack's rank-zero statistics and read episode lengths once per rollout.
+    completed_lengths = (
+      torch.empty_like(self.consecutive, dtype=torch.long) if self.rank == 0 else None
+    )
+    motion_metrics: defaultdict[str, list[float]] = defaultdict(list)
     for step in range(self.cfg.num_steps_per_env):
       observations = self.observations
       self.rollout_observations[step + 1] = observations
       self.consecutive[step].copy_(self._has_previous)
       self.teacher_actions[step].copy_(self.teacher(observations))
       actions = self.model.act(observations, sample=True)
-      next_obs, _, terminated, truncated, _ = self.env.step(actions)
+      next_obs, _, terminated, truncated, extras = self.env.step(actions)
       self.observations = pulse_observations(next_obs, self.num_envs)
-      self._has_previous = ~(terminated | truncated)
+      done = terminated | truncated
+      self._has_previous = ~done
+      if completed_lengths is not None:
+        self._episode_lengths.add_(1)
+        completed_lengths[step] = torch.where(done, self._episode_lengths, 0)
+        self._episode_lengths.masked_fill_(done, 0)
+        for name, value in extras["log"].items():
+          if name.startswith("Metrics/motion/"):
+            motion_metrics[name].append(value)
     self.num_samples += self.num_envs * self.cfg.num_steps_per_env * self.world_size
+    if completed_lengths is None:
+      return {}
+    self._recent_episode_lengths.extend(
+      completed_lengths[completed_lengths > 0].tolist()
+    )
+    metrics = {name: mean(values) for name, values in motion_metrics.items()}
+    if self._recent_episode_lengths:
+      metrics["Train/mean_episode_length"] = mean(self._recent_episode_lengths)
+    return metrics
 
   def update(self) -> dict[str, float]:
     self.model.train()
@@ -287,7 +313,7 @@ class PulseRunner:
     with writer if writer is not None else nullcontext():
       while self.iteration < self.cfg.max_iterations:
         start = perf_counter()
-        self.collect_rollout()
+        rollout_metrics = self.collect_rollout()
         metrics = self.update()
         if writer is not None:
           metrics["kl_weight"] = self.kl_weight
@@ -299,6 +325,8 @@ class PulseRunner:
           )
           for name, value in metrics.items():
             writer.add_scalar(f"pulse/{name}", value, self.num_samples)
+          for name, value in rollout_metrics.items():
+            writer.add_scalar(name, value, self.num_samples)
           print(
             f"[PULSE] iteration {self.iteration}/{self.cfg.max_iterations}, "
             f"samples {self.num_samples:,}, action {metrics['action_loss']:.4f}, "
@@ -342,3 +370,5 @@ class PulseRunner:
     self.iteration = checkpoint["iteration"]
     self.num_samples = checkpoint["num_samples"]
     self._has_previous.zero_()
+    self._episode_lengths.zero_()
+    self._recent_episode_lengths.clear()

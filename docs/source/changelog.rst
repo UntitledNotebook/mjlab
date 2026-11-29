@@ -15,6 +15,8 @@ Added
   proprioceptive latent prior and action decoder.
 - Added FP32 short attention, compiled CUDA updates, and multi-GPU launch
   support for PULSE training.
+- Added TensorBoard logging of mean episode length and ScaleTrack tracking
+  errors during PULSE training.
 
 Fixed
 ^^^^^

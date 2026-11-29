@@ -5,6 +5,7 @@ from unittest.mock import MagicMock
 
 import pytest
 import torch
+from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
 from tensordict import TensorDict
 
 from mjlab.envs import ManagerBasedRlEnv
@@ -60,7 +61,13 @@ def pulse_system(tmp_path: Path):
     obs["action"].copy_(action[:, None, :])
     terminated = torch.tensor([step_number == 1, False])
     truncated = torch.tensor([False, step_number == 2])
-    return dict(obs.items()), torch.full((2,), float("nan")), terminated, truncated, {}
+    return (
+      dict(obs.items()),
+      torch.full((2,), float("nan")),
+      terminated,
+      truncated,
+      {"log": {}},
+    )
 
   env.step.side_effect = step
   runner_cfg = PulseRunnerCfg(
@@ -156,6 +163,33 @@ def test_pulse_update_and_checkpoint(pulse_system, tmp_path: Path):
   assert runner.num_samples == 4
   with torch.no_grad():
     torch.testing.assert_close(model.act(obs, sample=False), expected_action)
+
+
+def test_pulse_logs_scaletrack_metrics(pulse_system, tmp_path: Path):
+  runner, _, _, env, _ = pulse_system
+  runner.cfg.max_iterations = 3
+  step = env.step.side_effect
+  error_tag = "Metrics/motion/error_body_pos_g"
+
+  def step_with_episode_metrics(action: torch.Tensor):
+    obs, rewards, _, _, extras = step(action)
+    step_number = env.step.call_count
+    terminated = torch.full((2,), step_number == 3)
+    truncated = torch.tensor([False, step_number == 4])
+    if step_number in (3, 4):
+      extras["log"][error_tag] = 2.0 if step_number == 3 else 4.0
+    return obs, rewards, terminated, truncated, extras
+
+  env.step.side_effect = step_with_episode_metrics
+  runner.learn()
+
+  events = EventAccumulator(str(tmp_path)).Reload()
+  lengths = events.Scalars("Train/mean_episode_length")
+  assert [event.step for event in lengths] == [8, 12]
+  assert [event.value for event in lengths] == pytest.approx([7 / 3, 7 / 3])
+  errors = events.Scalars(error_tag)
+  assert [event.step for event in errors] == [8]
+  assert [event.value for event in errors] == pytest.approx([3.0])
 
 
 def test_short_attention_preserves_transformer_output_and_gradients():
