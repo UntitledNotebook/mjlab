@@ -237,7 +237,10 @@ def simulate(args, model, aux, export, path, trials, seed, bayes=None):
       state = export_state
       hidden = state.get("h", x[:, :0])
     if step in LOCALIZATION_STEPS:
-      predicted_id, predicted_frame = localization(core, aux, hidden, state, final)
+      if bayes_state is not None:
+        predicted_id, predicted_frame = bayes_state["clip"], bayes_state["frame"]
+      else:
+        predicted_id, predicted_frame = localization(core, aux, hidden, state, final)
       if predicted_id is not None:
         error = (
           None if predicted_frame is None else (predicted_frame - cmd.time_steps).abs()
@@ -455,8 +458,9 @@ def main() -> None:
     .eval()
   )
   aux.load_state_dict(checkpoint["aux_state_dict"])
-  out = (
-    args.run / f"eval-{args.suite}-{args.intervention}{'-quick' if args.quick else ''}"
+  shift = f"{args.offset_frames:+d}" if args.intervention == "phase-shift" else ""
+  out = args.run / (
+    f"eval-{args.suite}-{args.intervention}{shift}{'-quick' if args.quick else ''}"
   )
   out.mkdir(parents=True, exist_ok=True)
   export = None
