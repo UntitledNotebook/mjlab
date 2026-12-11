@@ -21,11 +21,13 @@ from mjlab.tasks.blind_tracking import rl as blind_rl
 from mjlab.tasks.blind_tracking.env_cfg import EXCERPT_TASK, FULL_TASK, make_env_cfg
 from mjlab.tasks.blind_tracking.mdp import motion
 from mjlab.tasks.blind_tracking.policy import (
+  STAGED_WARMUP_STEPS,
   FrozenRolloutNormalizer,
   HierarchicalHead,
   PolicyCore,
 )
 from mjlab.tasks.blind_tracking.rl import (
+  BlindActor,
   BlindAuxPPO,
   BlindOptions,
   BlindTrackingRunner,
@@ -37,15 +39,20 @@ from mjlab.tasks.blind_tracking.rl import (
   zero_participation,
 )
 from mjlab.tasks.blind_tracking.staged import (
+  StagedTraining,
   TrainingPhase,
+  configure_staged_parameters,
   oracle_probability,
   rollout_action,
   training_phase,
 )
+from mjlab.tasks.blind_tracking.targets import hierarchical_loss
 
 
-def runner(task, arm="hybrid", steps=4):
-  cfg = make_env_cfg(task, arm, dr=False, noise=False, jitter=False)
+def runner(task, arm="hybrid", steps=4, teacher_geometry=False):
+  cfg = make_env_cfg(
+    task, arm, dr=False, noise=False, jitter=False, teacher_geometry=teacher_geometry
+  )
   cfg.scene.num_envs = 8
   device = get_test_device()
   wrapper = RslRlVecEnvWrapper(ManagerBasedRlEnv(cfg, device=device))
@@ -255,7 +262,7 @@ def test_staged_phase_recovers_only_after_consistent_confident_evidence(monkeypa
   hidden = torch.zeros(2, 512)
   state = core.initial(torch.zeros(2, 93))
   state["frame"].fill_(40)
-  state["calls"].fill_(10)
+  state["calls"].fill_(STAGED_WARMUP_STEPS)
   observations = [torch.full((2,), frame) for frame in range(91, 96)]
   confidence = torch.tensor([0.5, 0.1])
   monkeypatch.setattr(
@@ -309,6 +316,145 @@ def test_staged_budget_keeps_teacher_out_of_on_policy_ppo():
   )
   alg.act.assert_called_once_with(obs)
   supervisor.collect_action.assert_not_called()
+
+
+@pytest.mark.parametrize(("frame", "first_mass"), ((49, 0.75), (50, 0.25)))
+def test_staged_hierarchy_normalizes_soft_neighbors_across_second_boundary(
+  frame,
+  first_mass,
+  monkeypatch,
+):
+  head = HierarchicalHead(30)
+  heads = torch.zeros(1, 30)
+  heads[0, 0] = 1.0
+  monkeypatch.setattr(head, "second_logits", Mock(return_value=heads))
+  monkeypatch.setattr(head, "clip", nn.Linear(512, 9, bias=False))
+  monkeypatch.setattr(head, "frame_logits", Mock(return_value=torch.zeros(1, 3, 50)))
+  probabilities = heads.log_softmax(-1)[0]
+  expected = (
+    2
+    - (first_mass * probabilities[0] + (1 - first_mass) * probabilities[1])
+    / torch.tensor(30.0).log()
+  )
+  actual = hierarchical_loss(
+    head, torch.zeros(1, 512), torch.tensor([[0, frame, 1500, 3]]), staged=True
+  )
+  torch.testing.assert_close(actual, expected)
+
+
+def test_staged_supervision_preserves_controller_and_warms_ppo(
+  synthetic_motion,  # noqa: F811
+  tmp_path,
+):
+  trainer = runner(EXCERPT_TASK, "staged", teacher_geometry=True)
+  alg, env = trainer.blind_algorithm, trainer.env
+  teacher = BlindActor(BlindOptions("t0")).to(env.device).eval().requires_grad_(False)
+  supervisor = StagedTraining(alg, teacher, None, seed=12)
+  groups = (
+    alg.core.experts,
+    alg.core.expert_projection,
+    alg.core.trunk,
+    alg.core.normalizer,
+  )
+  gru_input = alg.core.gru.get_parameter("weight_ih_l0")
+  critic = alg.value_parameters[0]
+
+  def snapshot():
+    return [
+      value.clone() for module in groups for value in module.state_dict().values()
+    ]
+
+  for phase in (
+    TrainingPhase.CALIBRATION,
+    TrainingPhase.MIXED_DAGGER,
+    TrainingPhase.STUDENT_DAGGER,
+  ):
+    configure_staged_parameters(alg, phase)
+    control = snapshot()
+    residual = alg.core.residual.weight.detach().clone()
+    gru = gru_input.detach().clone()
+    old_critic = critic.detach().clone()
+    obs = env.get_observations()
+    with torch.no_grad():
+      for _ in range(alg.storage.num_transitions_per_env):
+        action = supervisor.collect_action(
+          obs, float(phase == TrainingPhase.CALIBRATION)
+        )
+        obs, rewards, dones, extras = env.step(action)
+        alg.process_env_step(obs, rewards, dones, extras)
+        supervisor.reset(dones)
+      if phase == TrainingPhase.STUDENT_DAGGER:
+        alg.compute_returns(obs)
+    mean, _ = alg.replay(
+      next(alg.blocks()),
+      calibration=phase == TrainingPhase.CALIBRATION,
+      detach_residual=True,
+    )
+    assert all(
+      grad is None
+      for grad in torch.autograd.grad(
+        mean.sum(), tuple(alg.core.gru.parameters()), allow_unused=True
+      )
+    )
+    metrics = supervisor.update(phase)
+    assert "bayes_emission_loss" in metrics
+    assert not torch.equal(gru_input, gru)
+    unchanged = all(torch.equal(a, b) for a, b in zip(control, snapshot(), strict=True))
+    assert unchanged == (phase != TrainingPhase.CALIBRATION)
+    assert torch.equal(alg.core.residual.weight, residual) == (
+      phase == TrainingPhase.CALIBRATION
+    )
+    assert torch.equal(critic, old_critic) == (phase != TrainingPhase.STUDENT_DAGGER)
+
+  configure_staged_parameters(alg, TrainingPhase.PPO)
+  critic_step = alg.optimizer.state[critic]["step"].clone()
+  alg.begin_staged_ppo()
+  assert alg.optimizer.state.keys() <= set(alg.value_parameters)
+  assert torch.equal(alg.optimizer.state[critic]["step"], critic_step)
+  assert alg.learning_rate == 3e-4
+  assert alg.optimizer.param_groups[1]["lr"] == pytest.approx(3e-5)
+  std = alg.blind_actor.distribution.std_param
+  torch.testing.assert_close(std, torch.full_like(std, 0.2))
+  collect(trainer)
+  metrics = alg.update()
+  assert metrics["preupdate_mean_action_drift"] < 1e-5
+  assert metrics["staged_handoff_kl"] <= 2 * alg.desired_kl
+  collect(trainer)
+  assert "staged_handoff_kl" not in alg.update()
+  path = tmp_path / "staged-ppo.pt"
+  trainer.save(str(path))
+  trainer.load(str(path), map_location=trainer.device)
+  assert alg.staged_ppo_started and len(alg.optimizer.param_groups) == 2
+  assert alg.optimizer.param_groups[1]["lr"] == pytest.approx(
+    alg.learning_rate * alg.options.staged_trunk_lr_scale
+  )
+  alg.options.staged_trunk_lr_scale = 0.0
+  trainer.load(str(path), map_location=trainer.device)
+  configure_staged_parameters(alg, TrainingPhase.PPO)
+  assert alg.optimizer.param_groups[1]["lr"] == 0
+  assert not any(p.requires_grad for p in alg.core.trunk.parameters())
+  env.close()
+
+
+def test_staged_handoff_backtracks_only_actor(synthetic_motion):  # noqa: F811
+  trainer = runner(EXCERPT_TASK, "staged")
+  alg = trainer.blind_algorithm
+  configure_staged_parameters(alg, TrainingPhase.PPO)
+  alg.begin_staged_ppo()
+  collect(trainer)
+  bias = alg.core.trunk[-1].get_parameter("bias")
+  before = bias.detach().clone()
+  critic = alg.value_parameters[0]
+  old_critic = critic.detach().clone()
+  with torch.no_grad():
+    bias.add_(0.2)
+  accepted, proposed, retries = alg._bound_handoff_step([bias], [before], 0.0)
+  assert proposed > 1 and retries > 0
+  assert 0 < accepted <= 2 * alg.desired_kl
+  assert accepted == pytest.approx(alg._rollout_action_kl())
+  assert not torch.equal(bias, before)
+  torch.testing.assert_close(critic, old_critic, rtol=0, atol=0)
+  trainer.env.close()
 
 
 def test_auxiliary_data_is_not_in_model_observation_groups():

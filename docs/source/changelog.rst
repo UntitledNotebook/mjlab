@@ -34,6 +34,9 @@ Fixed
   continue training through harmless replay rounding.
 - Matched staged recurrent replay to collection and allowed gradual phase
   recovery after consistent evidence of an adjacent-second timing error.
+- Trained staged localization independently of action imitation, froze the
+  calibrated controller through DAgger, and stabilized the transition to PPO
+  with critic warmup, lower initial exploration, and a first-update KL bound.
 
 Version 1.6.0 (August 8, 2026)
 ------------------------------

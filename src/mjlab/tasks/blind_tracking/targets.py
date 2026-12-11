@@ -13,7 +13,7 @@ from .motion import BlindTrackingMotion, heading_quat
 from .policy import DETACHED, FrozenRolloutNormalizer, HierarchicalHead
 
 FUTURE_ARMS = ("future", "phys-future", "detached")
-PHYSICAL_ARMS = ("physical", "phys-future", "staged")
+PHYSICAL_ARMS = ("physical", "phys-future")
 
 
 def masked_mean(value: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
@@ -58,7 +58,7 @@ def hierarchical_loss(
   head: HierarchicalHead,
   h: torch.Tensor,
   indices: torch.Tensor,
-  early: bool = False,
+  staged: bool = False,
 ) -> torch.Tensor:
   clip, frame, length, age = indices.unbind(-1)
   seconds = (length + 49) // 50
@@ -85,17 +85,16 @@ def hierarchical_loss(
   log_within = within_logits.masked_fill(
     frames >= within_count[..., None], float("-inf")
   ).log_softmax(-1)
+  frame_scale = math.log(50) if staged else within_count.clamp_min(2).log()
   frame_loss = -(
-    mass
-    * log_within.gather(-1, frac[..., None]).squeeze(-1)
-    / within_count.clamp_min(2).log()
+    mass * log_within.gather(-1, frac[..., None]).squeeze(-1) / frame_scale
   ).sum(-1)
   id_loss = clip_loss(head.clip(h), clip, reduction="none").view_as(frame)
-  loss = (id_loss + sec_loss + frame_loss) / 3
-  if early:
+  loss = id_loss + sec_loss + frame_loss
+  if staged:
     weight = torch.where(age < 15, 3.0, 1.0)
     return (loss * weight).sum() / weight.sum()
-  return loss.mean()
+  return loss.mean() / 3
 
 
 class ReferenceTargets:
@@ -175,7 +174,7 @@ class AuxiliaryHeads(nn.Module):
       self.phase = nn.Linear(512, 512)
     if arm == "future-pose":
       self.future_pose = nn.Linear(512, 24)
-    if arm in PHYSICAL_ARMS:
+    if arm in PHYSICAL_ARMS or arm == "staged":
       self.physical = nn.Linear(512, 45)
     if arm in ("future", "phys-future"):
       self.future = nn.Linear(512, 5 * width)
@@ -239,6 +238,11 @@ class AuxiliaryHeads(nn.Module):
     latent,
   ):
     arm = self.arm
+    if arm == "staged":
+      weight = torch.where(indices[..., 3] < 15, 3.0, 1.0)
+      return hierarchical_loss(core.hierarchy, h, indices, staged=True) + (
+        0.25 * self.physical_loss(self.physical(h), physical, weight)
+      )
     losses = []
     if arm in ("clip-head", "clip-phase"):
       losses.append(clip_loss(self.clip(h), indices[..., 0]))
@@ -254,13 +258,11 @@ class AuxiliaryHeads(nn.Module):
     if arm == "future-pose":
       losses.append(regression(self.future_pose(h).reshape_as(target), target, mask))
     if arm in PHYSICAL_ARMS:
-      weight = torch.where(indices[..., 3] < 15, 3.0, 1.0) if arm == "staged" else None
-      losses.append(self.physical_loss(self.physical(h), physical, weight))
+      losses.append(self.physical_loss(self.physical(h), physical))
     if arm in ("future", "phys-future"):
       losses.append(regression(self.future(h).reshape_as(target), target, mask))
-    if arm in ("hier-time", "staged"):
-      head = self.hierarchy if arm == "hier-time" else core.hierarchy
-      losses.append(hierarchical_loss(head, h, indices, early=arm == "staged"))
+    if arm == "hier-time":
+      losses.append(hierarchical_loss(self.hierarchy, h, indices))
     if arm == "dynamics":
       pred = self.dynamics(torch.cat((h, action), -1))
       losses.append(regression(pred, self.dynamics_stats(next_obs), valid))

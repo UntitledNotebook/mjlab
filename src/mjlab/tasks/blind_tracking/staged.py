@@ -1,13 +1,14 @@
 """Budgeted supervised phases before the strictly on-policy staged update."""
 
 from enum import IntEnum
+from itertools import chain
 
 import torch
 from tensordict import TensorDict
 from torch.nn import functional as F
 
-from .policy import FrozenRolloutNormalizer
-from .rl import BlindActor, BlindAuxPPO
+from .policy import STAGED_WARMUP_STEPS, FrozenRolloutNormalizer
+from .rl import BlindActor, BlindAuxPPO, observation, rank_mean
 
 
 class TrainingPhase(IntEnum):
@@ -51,6 +52,17 @@ def rollout_action(
   return supervisor.collect_action(obs, probability)
 
 
+def configure_staged_parameters(alg: BlindAuxPPO, phase: TrainingPhase) -> None:
+  cal = phase == TrainingPhase.CALIBRATION
+  ppo = phase == TrainingPhase.PPO
+  alg.core.experts.requires_grad_(cal)
+  alg.core.expert_projection.requires_grad_(cal)
+  alg.core.trunk.requires_grad_(cal or (ppo and alg.options.staged_trunk_lr_scale > 0))
+  alg.core.residual.requires_grad_(not cal)
+  # The calibrated controller consumes these same normalized features in DAgger.
+  alg.adapt_actor_normalizer = cal
+
+
 class StagedTraining:
   """Supervised updates read only their own rollout, never a PPO rollout."""
 
@@ -90,32 +102,82 @@ class StagedTraining:
 
   def update(self, phase: TrainingPhase) -> dict[str, float]:
     alg = self.alg
+    staged = alg.core.arm == "staged"
     calibration = phase == TrainingPhase.CALIBRATION
-    frozen = (
-      {id(p) for p in alg.core.experts.parameters()}
-      if alg.core.arm == "staged" and not calibration
-      else set()
-    )
-    train_parameters = [p for p in alg.actor_parameters if id(p) not in frozen]
+    warm_critic = staged and phase == TrainingPhase.STUDENT_DAGGER
+    train_parameters = [p for p in alg.actor_parameters if p.requires_grad]
+    imitation_parameters = []
+    if staged:
+      core = alg.core
+      modules = (
+        (core.experts, core.expert_projection, core.trunk)
+        if calibration
+        else (core.residual,)
+      )
+      imitation_parameters = list(chain.from_iterable(m.parameters() for m in modules))
+      imitation_ids = {id(p) for p in imitation_parameters}
+      train_parameters = [p for p in train_parameters if id(p) not in imitation_ids]
     totals = []
-    for _ in range(alg.num_learning_epochs):
+    localization = self.labels.new_zeros(7, dtype=torch.float64)
+    for epoch in range(alg.num_learning_epochs):
       for rows in alg.blocks():
-        mean, h = alg.replay(rows, calibration=calibration)
+        mean, h = alg.replay(
+          rows, calibration=calibration, detach_residual=staged and not calibration
+        )
         error = (mean - self.labels[:, rows]) / (self.label_stats.std + 1e-4)
         imitation = F.smooth_l1_loss(error, torch.zeros_like(error))
         auxiliary = alg.auxiliary(rows, h)
-        weight = (
-          alg.grad_weight(imitation, auxiliary, 0.25)
-          if phase == TrainingPhase.STUDENT_DAGGER
-          else alg.options.aux_weight
-        )
+        weight = 1.0 if staged else alg.options.aux_weight
+        value_loss = imitation.new_zeros(())
+        if warm_critic:
+          value = alg.blind_critic(alg.data[:, rows])
+          value_loss = F.mse_loss(value, alg.storage.returns[:, rows])
         alg._optimizer_step(
-          alg.optimizer, train_parameters, imitation + weight * auxiliary
+          alg.optimizer,
+          train_parameters,
+          imitation + weight * auxiliary + value_loss,
+          imitation_parameters,
+          alg.value_parameters if warm_critic else (),
         )
-        totals.append(torch.stack((imitation.detach(), auxiliary.detach())))
+        totals.append(
+          torch.stack((imitation.detach(), auxiliary.detach(), value_loss.detach()))
+        )
+        if staged and epoch == alg.num_learning_epochs - 1:
+          with torch.no_grad():
+            clip, frame, _, age = observation(alg.data, ("aux_targets", "indices"))[
+              :, rows
+            ].unbind(-1)
+            correct = h[..., 512:521].argmax(-1) == clip
+            error_frames = (h[..., 521] - frame).abs()
+            early = age < STAGED_WARMUP_STEPS
+            localization += torch.stack(
+              (
+                correct.sum(),
+                error_frames.new_tensor(clip.numel()),
+                error_frames.sum(),
+                (error_frames * correct).sum(),
+                (error_frames * early).sum(),
+                early.sum(),
+                (correct & early).sum(),
+              )
+            )
+    diagnostics = alg.update_bayes()
+    if staged:
+      right, count, error, conditional, early_error, early_count, early_right = (
+        rank_mean(localization).tolist()
+      )
+      diagnostics.update(
+        clip_accuracy=right / count,
+        phase_mae_frames=error / count,
+        phase_mae_given_id_frames=conditional / max(right, 1),
+        early_phase_mae_frames=early_error / max(early_count, 1),
+        early_clip_accuracy=early_right / max(early_count, 1),
+      )
     self.label_stats.commit()
     alg.commit()
     alg.storage.clear()
     alg.completed_updates += 1
-    action, aux = torch.stack(totals).mean(0).tolist()
-    return {"imitation": action, "aux": aux}
+    action, aux, value = torch.stack(totals).mean(0).tolist()
+    if warm_critic:
+      diagnostics["critic_warmup_loss"] = value
+    return {"imitation": action, "aux": aux, **diagnostics}

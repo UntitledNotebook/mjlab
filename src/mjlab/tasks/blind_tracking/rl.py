@@ -30,6 +30,7 @@ from .odometry import odometry_loss
 from .policy import (
   DETACHED,
   STAGED_STATE_KEYS,
+  STAGED_WARMUP_STEPS,
   FrozenRolloutNormalizer,
   PolicyCore,
   export_actor,
@@ -56,6 +57,7 @@ class BlindOptions:
   aux_grad_cap: bool = False
   detach_explicit: bool = False
   graft: str | None = None
+  staged_trunk_lr_scale: float = 0.1
 
 
 @dataclass
@@ -68,7 +70,7 @@ def make_runner_cfg(options: BlindOptions) -> BlindRunnerCfg:
     experiment_name="blind_tracking",
     logger="tensorboard",
     upload_model=False,
-    num_steps_per_env=192 if options.full else 24,
+    num_steps_per_env=192 if options.full else (48 if options.arm == "staged" else 24),
     max_iterations=625 if options.full else 2500,
     save_interval=125 if options.full else 500,
     blind=options,
@@ -307,6 +309,9 @@ class BlindAuxPPO(PPO):
       steps, env.num_envs, 256 if arm == "t0-latent" else 0, device=device
     )
     self.completed_updates = 0
+    self.adapt_actor_normalizer = True
+    self.staged_ppo_started = False
+    self._staged_ppo_handoff = False
     self.last_grad_metrics: dict[str, float] = {}
     self.bayes = (
       BayesEmission(self.core.seconds).to(device) if arm == "staged" else None
@@ -378,7 +383,8 @@ class BlindAuxPPO(PPO):
   def accumulate(self, obs: TensorDict) -> None:
     x = observation(obs, "actor")
     critic = observation(obs, "critic")
-    self.core.normalizer.accumulate(x)
+    if self.adapt_actor_normalizer:
+      self.core.normalizer.accumulate(x)
     self.blind_critic.normalizer.accumulate(critic)
     if self.core.arm == "t0":
       self.core.geometry_normalizer.accumulate(observation(obs, "geometry"))
@@ -424,7 +430,13 @@ class BlindAuxPPO(PPO):
     for start in range(0, self.storage.num_envs, width):
       yield slice(start, start + width)
 
-  def replay(self, rows: slice, *, calibration: bool = False):
+  def replay(
+    self,
+    rows: slice,
+    *,
+    calibration: bool = False,
+    detach_residual: bool = False,
+  ):
     obs = cast(TensorDict, self.data[:, rows])
     state = {name: value[rows] for name, value in self.rollout_state.items()}
     return self.replay_block(
@@ -434,6 +446,7 @@ class BlindAuxPPO(PPO):
       self.evictions[:, rows],
       odom_poses=None if self.odom_poses is None else self.odom_poses[:, rows],
       calibration=calibration,
+      detach_residual=detach_residual,
     )
 
   def replay_block(
@@ -445,6 +458,7 @@ class BlindAuxPPO(PPO):
     *,
     odom_poses: torch.Tensor | None = None,
     calibration: bool = False,
+    detach_residual: bool = False,
   ):
     core = self.core
     raw = observation(obs, "actor")
@@ -493,7 +507,7 @@ class BlindAuxPPO(PPO):
         state = core.reset_state(state, dones[step])
       staged = torch.stack(clips), torch.stack(frames)
     mean, _, features = core.action_features(
-      prop, h, ref, staged, calibration=calibration
+      prop, h, ref, staged, calibration=calibration, detach_residual=detach_residual
     )
     if staged is not None:
       features = torch.cat(
@@ -536,14 +550,14 @@ class BlindAuxPPO(PPO):
       clips, frame, _, age = indices.unbind(-1)
       belief = F.cross_entropy(
         h[..., 512:521].flatten(0, 1), clips.flatten(), reduction="none"
-      ).view_as(frame)
+      ).view_as(frame) / math.log(9)
       weights = torch.where(age < 15, 3.0, 1.0)
       pace_error = h[..., 521] - frame
-      valid = (age >= 10) & (pace_error.detach().abs() <= 8)
+      valid = (age >= STAGED_WARMUP_STEPS) & (pace_error.detach().abs() <= 8)
       pace = F.smooth_l1_loss(
         pace_error, torch.zeros_like(pace_error), reduction="none"
       )
-      loss = loss + 0.1 * (
+      loss = loss + (
         (belief * weights).sum() / weights.sum()
         + (pace * valid).sum() / valid.sum().clamp_min(1)
       )
@@ -551,8 +565,9 @@ class BlindAuxPPO(PPO):
         loss = loss + self.aux.memory_loss(h[..., 522:], physical, target, mask)
     return loss
 
-  def _optimizer_step(self, optimizer, parameters, loss, value_parameters=()):
-    combined = [*parameters, *value_parameters]
+  def _optimizer_step(self, optimizer, parameters, loss, *other_groups):
+    groups = (parameters, *other_groups)
+    combined = [parameter for group in groups for parameter in group]
     optimizer.zero_grad(set_to_none=True)
     if self.is_multi_gpu:
       loss = loss + zero_participation(combined)
@@ -564,10 +579,82 @@ class BlindAuxPPO(PPO):
         size = parameter.numel()
         parameter.grad.copy_(flat[offset : offset + size].view_as(parameter))
         offset += size
-    nn.utils.clip_grad_norm_(parameters, self.max_grad_norm)
-    if value_parameters:
-      nn.utils.clip_grad_norm_(value_parameters, self.max_grad_norm)
+    for group in groups:
+      nn.utils.clip_grad_norm_(group, self.max_grad_norm)
     optimizer.step()
+
+  def _set_learning_rate(self, rate: float) -> None:
+    self.learning_rate = rate
+    for group in self.optimizer.param_groups:
+      group["lr"] = rate * group.get("lr_scale", 1.0)
+
+  def _configure_staged_trunk_group(self, split: bool) -> None:
+    groups = self.optimizer.param_groups
+    if split == (len(groups) == 2):
+      return
+    if not split:
+      groups.pop()
+      groups[0]["params"] = self.actor_parameters + self.value_parameters
+      return
+
+    trunk = list(self.core.trunk.parameters())
+    trunk_ids = {id(parameter) for parameter in trunk}
+    group = self.optimizer.param_groups[0]
+    group["params"] = [p for p in group["params"] if id(p) not in trunk_ids]
+    scale = self.options.staged_trunk_lr_scale
+    self.optimizer.add_param_group(
+      {
+        "params": trunk,
+        "lr_scale": scale,
+        "lr": self.learning_rate * scale,
+      }
+    )
+
+  @torch.no_grad()
+  def begin_staged_ppo(self) -> None:
+    """Reset the action distribution and Adam moments for on-policy fine-tuning."""
+    self.blind_actor.distribution.std_param.fill_(0.20)
+    for parameter in self.actor_parameters:
+      self.optimizer.state.pop(parameter, None)
+    self._configure_staged_trunk_group(split=True)
+    self._set_learning_rate(3e-4)
+    self.staged_ppo_started = True
+    self._staged_ppo_handoff = True
+
+  @torch.no_grad()
+  def _rollout_action_kl(self) -> float:
+    old_parameters = self.storage.distribution_params
+    assert old_parameters is not None
+    distribution = self.blind_actor.distribution
+    divergences = []
+    for rows in self.blocks():
+      mean, _ = self.replay(rows)
+      distribution.update(mean)
+      divergences.append(
+        distribution.kl_divergence(
+          tuple(value[:, rows] for value in old_parameters), distribution.params
+        ).mean()
+      )
+    return float(rank_mean(torch.stack(divergences).mean()))
+
+  @torch.no_grad()
+  def _bound_handoff_step(
+    self, parameters: list[nn.Parameter], previous: list[torch.Tensor], prior_kl: float
+  ) -> tuple[float, float, int]:
+    # A small weight update can switch the hard phase for the rest of an episode.
+    # Backtrack the actor delta against the whole rollout, leaving the critic step.
+    proposal = kl = self._rollout_action_kl()
+    for backtracks in range(8):
+      if math.isfinite(kl) and kl <= 2 * self.desired_kl:
+        return kl, proposal, backtracks
+      for parameter, before in zip(parameters, previous, strict=True):
+        parameter.lerp_(before, 0.5)
+      kl = self._rollout_action_kl()
+    if math.isfinite(kl) and kl <= 2 * self.desired_kl:
+      return kl, proposal, 8
+    for parameter, before in zip(parameters, previous, strict=True):
+      parameter.copy_(before)
+    return prior_kl, proposal, 8
 
   def _ratio(self, actions, mean, rows):
     distribution = self.blind_actor.distribution
@@ -664,6 +751,10 @@ class BlindAuxPPO(PPO):
     st = self.storage
     old_parameters = st.distribution_params
     assert old_parameters is not None
+    staged = self.core.arm == "staged"
+    actor_parameters = [p for p in self.actor_parameters if p.requires_grad]
+    handoff = self._staged_ppo_handoff
+    handoff_kl, first_proposal, backtracks = 0.0, 0.0, 0
     metrics: dict[str, torch.Tensor] = {}
     for epoch in range(self.num_learning_epochs):
       for mb, rows in enumerate(self.blocks()):
@@ -693,32 +784,39 @@ class BlindAuxPPO(PPO):
               tuple(p[:, rows] for p in old_parameters), current.params
             ).mean()
           )
-          if self.schedule == "adaptive":
+          if self.schedule == "adaptive" and (not staged or epoch != 0 or mb != 0):
             if kl > self.desired_kl * 2:
-              self.learning_rate = max(1e-5, self.learning_rate / 1.5)
+              self._set_learning_rate(max(1e-5, self.learning_rate / 1.5))
             elif 0 < kl < self.desired_kl / 2:
-              self.learning_rate = min(1e-2, self.learning_rate * 1.5)
-            self.optimizer.param_groups[0]["lr"] = self.learning_rate
+              self._set_learning_rate(min(1e-2, self.learning_rate * 1.5))
         aux = h.sum() * 0.0
         if self.estimator_optimizer is None:
           aux = self.auxiliary(rows, h)
-        beta = self.options.aux_weight
+        beta = 1.0 if staged else self.options.aux_weight
+        cap_auxiliary = self.options.aux_grad_cap and not staged
         if aux.requires_grad and (
-          self.options.aux_grad_cap
-          or (epoch == mb == 0 and self.completed_updates % 10 == 0)
+          cap_auxiliary or (epoch == mb == 0 and self.completed_updates % 10 == 0)
         ):
-          beta = self.grad_weight(
-            loss_policy, aux, 0.5 if self.options.aux_grad_cap else None
-          )
+          weight = self.grad_weight(loss_policy, aux, 0.5 if cap_auxiliary else None)
+          if not staged:
+            beta = weight
         loss = (
           loss_policy + self.value_loss_coef * loss_value - self.entropy_coef * entropy
         )
+        previous = [p.detach().clone() for p in actor_parameters] if handoff else []
         self._optimizer_step(
           self.optimizer,
-          [p for p in self.actor_parameters if p.requires_grad],
+          actor_parameters,
           loss + beta * aux,
           self.value_parameters,
         )
+        if handoff:
+          handoff_kl, proposal, count = self._bound_handoff_step(
+            actor_parameters, previous, handoff_kl
+          )
+          if epoch == mb == 0:
+            first_proposal = proposal
+          backtracks += count
         for key, val in (
           ("value", loss_value),
           ("surrogate", loss_policy),
@@ -728,6 +826,13 @@ class BlindAuxPPO(PPO):
         ):
           metrics[key] = metrics.get(key, torch.zeros_like(val)) + val.detach()
     diagnostics = self.update_separate()
+    if handoff:
+      self._staged_ppo_handoff = False
+      diagnostics.update(
+        staged_handoff_kl=handoff_kl,
+        staged_handoff_first_proposal_kl=first_proposal,
+        staged_handoff_backtracks=backtracks,
+      )
     self.commit()
     st.clear()
     self.completed_updates += 1
@@ -761,17 +866,21 @@ class BlindAuxPPO(PPO):
     if self.odom_optimizer is not None:
       losses = [self._update_odometry(rows) for rows in self.blocks()]
       metrics["odometry_loss"] = float(torch.stack(losses).mean())
-    if self.bayes is not None and self.bayes_optimizer is not None:
-      x = observation(self.data, "actor").flatten(0, 1)
-      indices = observation(self.data, ("aux_targets", "indices")).flatten(0, 1)
-      rows = torch.randint(
-        len(x), (min(2048, len(x)),), device=x.device, generator=self.action_rng
-      )
-      shuffle = torch.randperm(rows.numel(), device=x.device, generator=self.action_rng)
-      loss = self.bayes.fit_loss(self.core.normalizer(x[rows]), indices[rows], shuffle)
-      self._optimizer_step(self.bayes_optimizer, list(self.bayes.parameters()), loss)
-      metrics["bayes_emission_loss"] = float(loss.detach())
+    metrics.update(self.update_bayes())
     return metrics
+
+  def update_bayes(self) -> dict[str, float]:
+    if self.bayes is None or self.bayes_optimizer is None:
+      return {}
+    x = observation(self.data, "actor").flatten(0, 1)
+    indices = observation(self.data, ("aux_targets", "indices")).flatten(0, 1)
+    rows = torch.randint(
+      len(x), (min(2048, len(x)),), device=x.device, generator=self.action_rng
+    )
+    shuffle = torch.randperm(rows.numel(), device=x.device, generator=self.action_rng)
+    loss = self.bayes.fit_loss(self.core.normalizer(x[rows]), indices[rows], shuffle)
+    self._optimizer_step(self.bayes_optimizer, list(self.bayes.parameters()), loss)
+    return {"bayes_emission_loss": float(loss.detach())}
 
   def _update_odometry(self, rows: slice) -> torch.Tensor:
     assert self.last_obs is not None and self.odom_optimizer is not None
@@ -822,6 +931,7 @@ class BlindAuxPPO(PPO):
     data.update(
       aux_state_dict=self.aux.state_dict(),
       completed_updates=self.completed_updates,
+      staged_ppo_started=self.staged_ppo_started,
       estimator_optimizer=(
         self.estimator_optimizer.state_dict() if self.estimator_optimizer else None
       ),
@@ -834,7 +944,15 @@ class BlindAuxPPO(PPO):
     return data
 
   def load(self, loaded_dict: dict, load_cfg: dict | None, strict: bool) -> bool:
+    self.staged_ppo_started = loaded_dict.get("staged_ppo_started", False)
+    self._staged_ppo_handoff = False
+    staged = self.core.arm == "staged"
+    if staged:
+      self._configure_staged_trunk_group(split=self.staged_ppo_started)
     result = super().load(loaded_dict, load_cfg, strict)
+    if staged and self.staged_ppo_started:
+      self.optimizer.param_groups[1]["lr_scale"] = self.options.staged_trunk_lr_scale
+      self._set_learning_rate(self.learning_rate)
     self.aux.load_state_dict(loaded_dict["aux_state_dict"], strict=strict)
     self.completed_updates = loaded_dict["completed_updates"]
     if self.estimator_optimizer is not None and loaded_dict["estimator_optimizer"]:

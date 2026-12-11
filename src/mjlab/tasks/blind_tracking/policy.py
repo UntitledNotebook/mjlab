@@ -39,6 +39,7 @@ ARMS = (
 ORACLES = ("t0", "spec-t1", "known-clip", "moe-t1")
 DETACHED = ("detached", "t0-latent")
 HISTORY = ("t0", "spec-t1", "explicit", "hybrid", "moe-t1", "staged", *DETACHED)
+STAGED_WARMUP_STEPS = 25
 STAGED_STATE_KEYS = (
   "belief",
   "frame",
@@ -349,9 +350,9 @@ class PolicyCore(nn.Module):
       (evidence == 5) & (confidence >= 0.2) & (error.abs() > 8) & (error.abs() <= 65)
     )
     correction = torch.where(recover, 0.5 * error.clamp(-1, 1), correction)
-    frame = torch.where(calls < 10, observed, predicted + correction)
+    frame = torch.where(calls < STAGED_WARMUP_STEPS, observed, predicted + correction)
     state["frame"] = frame.clamp(0, self.scope_frames - 1)
-    state["calls"] = (calls + 1).clamp_max(10)
+    state["calls"] = (calls + 1).clamp_max(STAGED_WARMUP_STEPS)
     return clip.detach(), state["frame"].detach()
 
   def action_features(
@@ -364,6 +365,7 @@ class PolicyCore(nn.Module):
     intervention: str = "none",
     offset: int = 0,
     calibration: bool = False,
+    detach_residual: bool = False,
   ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     arm = self.arm
     extra = None
@@ -380,7 +382,7 @@ class PolicyCore(nn.Module):
         self.experts(clip, frame.unsqueeze(-1) / self.scope_frames)
       )
       if arm == "staged" and not calibration and intervention != "zero-residual":
-        extra = extra + self.residual(h)
+        extra = extra + self.residual(h.detach() if detach_residual else h)
     elif arm in ("spec-t1", "explicit", "hybrid"):
       if arm == "spec-t1":
         clip = F.one_hot(reference[..., 0].long(), 9).to(x.dtype)

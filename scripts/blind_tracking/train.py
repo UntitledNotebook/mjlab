@@ -35,6 +35,7 @@ from mjlab.tasks.blind_tracking.rl import (
 from mjlab.tasks.blind_tracking.staged import (
   StagedTraining,
   TrainingPhase,
+  configure_staged_parameters,
   oracle_probability,
   rollout_action,
   training_phase,
@@ -62,6 +63,12 @@ def parse_args() -> argparse.Namespace:
   parser.add_argument("--aux-weight", type=float, default=0.1)
   parser.add_argument("--aux-grad-cap", action="store_true")
   parser.add_argument("--detach-explicit", action="store_true")
+  parser.add_argument(
+    "--staged-trunk-lr-scale",
+    type=float,
+    default=0.1,
+    help="Scale the staged PPO trunk learning rate, or use zero to keep it frozen.",
+  )
   parser.add_argument("--mini-batches", type=int, choices=(4, 8), default=4)
   parser.add_argument("--epochs", type=int)
   parser.add_argument("--global-envs", type=int)
@@ -70,6 +77,8 @@ def parse_args() -> argparse.Namespace:
   args = parser.parse_args()
   if args.arm == "staged" and args.graft is None and not (args.teacher and args.oracle):
     parser.error("staged requires both a same-scope --teacher and --oracle")
+  if not 0 <= args.staged_trunk_lr_scale <= 1:
+    parser.error("--staged-trunk-lr-scale must be in [0, 1]")
   if args.graft and (args.arm != "staged" or not args.resume):
     parser.error("--graft requires --arm staged and --resume from the 80% checkpoint")
   if args.recipe == "oracle-dagger" and (
@@ -88,19 +97,18 @@ def parse_args() -> argparse.Namespace:
 def geometry(args: argparse.Namespace) -> tuple[int, int, int, int]:
   full = args.task == FULL_TASK
   staged = args.arm == "staged" and not args.graft
+  # Preserve 98,304 decisions per excerpt update with a longer staged sequence.
+  excerpt_steps = 48 if args.arm == "staged" else 24
+  standard = (2048, 192) if full else (98304 // excerpt_steps, excerpt_steps)
   if args.budget == "smoke":
-    envs, steps = (
-      ((2048, 192) if full else (4096, 24))
-      if args.profile
-      else ((64, 32) if full else (64, 24))
-    )
+    envs, steps = standard if args.profile else (64, 32 if full else excerpt_steps)
     return (
       args.global_envs or envs,
       args.steps or steps,
       args.iterations or (5 if staged else 2),
       args.epochs or 1,
     )
-  envs, steps = (2048, 192) if full else (4096, 24)
+  envs, steps = standard
   iterations = (625 if full else 2500) * (3 if args.budget == "confirm" else 1)
   return envs, steps, iterations, args.epochs or 5
 
@@ -180,6 +188,7 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
     args.aux_grad_cap,
     args.detach_explicit,
     args.graft,
+    args.staged_trunk_lr_scale,
   )
   runner_cfg = make_runner_cfg(options)
   runner_cfg.seed = seed
@@ -304,13 +313,21 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
         else TrainingPhase.PPO
       )
     )
-    if phase == TrainingPhase.PPO and last_phase not in (None, TrainingPhase.PPO):
-      obs, _ = wrapped.reset()
-      alg.blind_actor.reset()
-    if args.arm == "staged" and phase != TrainingPhase.CALIBRATION:
-      alg.core.experts.requires_grad_(False)
+    if phase != last_phase:
+      if args.arm == "staged":
+        configure_staged_parameters(alg, phase)
+      if (
+        staged
+        and phase == TrainingPhase.PPO
+        and training_phase(iteration - 1, iterations) != TrainingPhase.PPO
+      ):
+        alg.begin_staged_ppo()
+        obs, _ = wrapped.reset()
+        alg.blind_actor.reset()
     last_phase = phase
     probability = oracle_probability(phase, iteration, iterations) if staged else 0.0
+    rollout_std = float(alg.blind_actor.distribution.std_param.detach().mean())
+    initial_lr = alg.learning_rate
     t0 = time.perf_counter()
     rollout_exposure = torch.zeros_like(exposure)
     position_stats = torch.zeros(2, device=device, dtype=torch.float64)
@@ -346,7 +363,9 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
         finite = position_error.isfinite()
         position_stats[0] += torch.where(finite, position_error, 0.0).sum()
         position_stats[1] += finite.sum()
-      if phase == TrainingPhase.PPO:
+      if phase == TrainingPhase.PPO or (
+        staged and phase == TrainingPhase.STUDENT_DAGGER
+      ):
         alg.compute_returns(obs)
     exposure += rollout_exposure
     rollout_stats = torch.cat(
@@ -377,6 +396,9 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
         "update": iteration + 1,
         "phase": phase.name,
         "teacher_probability": probability,
+        "rollout_action_std": rollout_std,
+        "initial_learning_rate": initial_lr,
+        "learning_rate": alg.learning_rate,
         "collect_s": collection,
         "learn_s": learning,
         "transitions_per_s": transitions / (collection + learning),
@@ -406,8 +428,17 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
         if isinstance(value, (int, float)):
           writer.add_scalar(key, value, iteration + 1)
       runner.current_learning_iteration = iteration + 1
-      if staged and iteration + 1 == iterations * 4 // 5:
-        runner.save(str(log_dir / "staged-80pct.pt"))
+      if staged:
+        next_phase = training_phase(iteration + 1, iterations)
+        if (
+          phase == TrainingPhase.CALIBRATION
+          and next_phase == TrainingPhase.MIXED_DAGGER
+        ):
+          runner.save(str(log_dir / "staged-calibrated.pt"))
+        if phase == TrainingPhase.STUDENT_DAGGER and next_phase == TrainingPhase.PPO:
+          runner.save(str(log_dir / "staged-dagger.pt"))
+        if phase == TrainingPhase.PPO and iteration + 1 == iterations * 4 // 5:
+          runner.save(str(log_dir / "staged-80pct.pt"))
       if (iteration + 1) % runner_cfg.save_interval == 0:
         runner.save(str(log_dir / f"model_{iteration + 1}.pt"))
       if (iteration + 1) % 25 == 0 or (iteration + 1) % runner_cfg.save_interval == 0:
