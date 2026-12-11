@@ -164,7 +164,15 @@ class ReferenceTargets:
 
 
 class AuxiliaryHeads(nn.Module):
-  def __init__(self, arm: str, seconds: int, width: int, memory: bool):
+  def __init__(
+    self,
+    arm: str,
+    seconds: int,
+    width: int,
+    memory: bool,
+    *,
+    hierarchy_nonlinear: bool = True,
+  ):
     super().__init__()
     self.arm = arm
     self.memory = memory
@@ -179,7 +187,7 @@ class AuxiliaryHeads(nn.Module):
     if arm in ("future", "phys-future"):
       self.future = nn.Linear(512, 5 * width)
     if arm == "hier-time":
-      self.hierarchy = HierarchicalHead(seconds)
+      self.hierarchy = HierarchicalHead(seconds, nonlinear=hierarchy_nonlinear)
     if arm == "dynamics":
       self.dynamics = nn.Linear(512 + 29, 64)
       self.dynamics_stats = FrozenRolloutNormalizer(64, epsilon=1e-4)

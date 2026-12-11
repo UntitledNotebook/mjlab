@@ -257,6 +257,33 @@ def test_hierarchical_decode_compares_joint_modes_across_seconds(monkeypatch):
   assert head.decode(torch.zeros(1, 512), torch.zeros(1, dtype=torch.long)).item() == 50
 
 
+def test_hierarchy_changes_feature_response_with_clip_and_second():
+  head = HierarchicalHead(30)
+  h = torch.randn(2, 512)
+  clips = torch.tensor([0, 3])
+  seconds = torch.tensor([[2, 7], [2, 7]])
+  pair = h[:, None].expand(-1, 2, -1)
+
+  by_clip = head.second_logits(pair, clips)
+  clip_response = by_clip[1] - by_clip[0]
+  assert not torch.allclose(clip_response[0], clip_response[1])
+
+  by_second = head.frame_logits(pair, clips[:1], seconds)
+  frame_response = by_second[1] - by_second[0]
+  assert not torch.allclose(frame_response[0], frame_response[1])
+  direct = head.frame_logits(h, clips[:1], seconds[:, 0])
+  torch.testing.assert_close(by_second[:, 0], direct)
+
+
+def test_legacy_staged_checkpoint_keeps_its_linear_head():
+  saved = BlindActor(BlindOptions("staged", hierarchy_nonlinear=False))
+  checkpoint = {"actor_state_dict": saved.state_dict()}
+  options = BlindOptions("staged")
+  options.match_checkpoint_hierarchy(checkpoint)
+  assert not options.hierarchy_nonlinear
+  BlindActor(options).load_state_dict(checkpoint["actor_state_dict"])
+
+
 def test_staged_phase_recovers_only_after_consistent_confident_evidence(monkeypatch):
   core = PolicyCore("staged", False)
   hidden = torch.zeros(2, 512)
@@ -345,62 +372,76 @@ def test_staged_hierarchy_normalizes_soft_neighbors_across_second_boundary(
 def test_staged_supervision_preserves_controller_and_warms_ppo(
   synthetic_motion,  # noqa: F811
   tmp_path,
+  monkeypatch,
 ):
   trainer = runner(EXCERPT_TASK, "staged", teacher_geometry=True)
   alg, env = trainer.blind_algorithm, trainer.env
   teacher = BlindActor(BlindOptions("t0")).to(env.device).eval().requires_grad_(False)
-  supervisor = StagedTraining(alg, teacher, None, seed=12)
-  groups = (
-    alg.core.experts,
-    alg.core.expert_projection,
-    alg.core.trunk,
-    alg.core.normalizer,
+  oracle = (
+    BlindActor(BlindOptions("moe-t1")).to(env.device).eval().requires_grad_(False)
   )
+  monkeypatch.setattr(
+    teacher, "forward", Mock(side_effect=AssertionError("T0 supplied a staged label"))
+  )
+  supervisor = StagedTraining(alg, teacher, oracle, seed=12)
+  names = ("experts", "expert_projection", "trunk", "normalizer")
+  for name in names:
+    getattr(alg.core, name).load_state_dict(getattr(oracle.core, name).state_dict())
   gru_input = alg.core.gru.get_parameter("weight_ih_l0")
   critic = alg.value_parameters[0]
 
   def snapshot():
     return [
-      value.clone() for module in groups for value in module.state_dict().values()
+      value.clone()
+      for name in names
+      for value in getattr(alg.core, name).state_dict().values()
     ]
 
+  control = snapshot()
   for phase in (
     TrainingPhase.CALIBRATION,
     TrainingPhase.MIXED_DAGGER,
     TrainingPhase.STUDENT_DAGGER,
   ):
     configure_staged_parameters(alg, phase)
-    control = snapshot()
     residual = alg.core.residual.weight.detach().clone()
     gru = gru_input.detach().clone()
     old_critic = critic.detach().clone()
     obs = env.get_observations()
+    probability = {
+      TrainingPhase.CALIBRATION: 1.0,
+      TrainingPhase.MIXED_DAGGER: 0.5,
+      TrainingPhase.STUDENT_DAGGER: 0.0,
+    }[phase]
     with torch.no_grad():
-      for _ in range(alg.storage.num_transitions_per_env):
-        action = supervisor.collect_action(
-          obs, float(phase == TrainingPhase.CALIBRATION)
+      for step in range(alg.storage.num_transitions_per_env):
+        x = observation(obs, "actor")
+        expected, *_ = oracle.core.step(
+          x, oracle.state or oracle.core.initial(x), oracle.reference(obs)
         )
+        action = supervisor.collect_action(obs, probability)
+        torch.testing.assert_close(supervisor.labels[step], expected, rtol=0, atol=0)
+        if phase == TrainingPhase.CALIBRATION:
+          torch.testing.assert_close(action, expected, rtol=0, atol=0)
         obs, rewards, dones, extras = env.step(action)
         alg.process_env_step(obs, rewards, dones, extras)
         supervisor.reset(dones)
       if phase == TrainingPhase.STUDENT_DAGGER:
         alg.compute_returns(obs)
-    mean, _ = alg.replay(
-      next(alg.blocks()),
-      calibration=phase == TrainingPhase.CALIBRATION,
-      detach_residual=True,
-    )
-    assert all(
-      grad is None
-      for grad in torch.autograd.grad(
-        mean.sum(), tuple(alg.core.gru.parameters()), allow_unused=True
+    if phase != TrainingPhase.CALIBRATION:
+      mean, _ = alg.replay(next(alg.blocks()), detach_residual=True)
+      assert all(
+        grad is None
+        for grad in torch.autograd.grad(
+          mean.sum(), tuple(alg.core.gru.parameters()), allow_unused=True
+        )
       )
-    )
     metrics = supervisor.update(phase)
     assert "bayes_emission_loss" in metrics
+    assert (metrics["imitation"] == 0.0) == (phase == TrainingPhase.CALIBRATION)
     assert not torch.equal(gru_input, gru)
-    unchanged = all(torch.equal(a, b) for a, b in zip(control, snapshot(), strict=True))
-    assert unchanged == (phase != TrainingPhase.CALIBRATION)
+    for before, after in zip(control, snapshot(), strict=True):
+      torch.testing.assert_close(before, after, rtol=0, atol=0)
     assert torch.equal(alg.core.residual.weight, residual) == (
       phase == TrainingPhase.CALIBRATION
     )
@@ -434,6 +475,21 @@ def test_staged_supervision_preserves_controller_and_warms_ppo(
   assert alg.optimizer.param_groups[1]["lr"] == 0
   assert not any(p.requires_grad for p in alg.core.trunk.parameters())
   env.close()
+
+
+def test_oracle_dagger_without_oracle_uses_t0_labels():
+  alg = Mock()
+  student = torch.zeros(2, 29)
+  label = torch.ones_like(student)
+  alg.storage.actions = student.unsqueeze(0)
+  alg.storage.step = 0
+  alg.transition.distribution_params = (student, None)
+  teacher = Mock(return_value=label)
+  supervisor = StagedTraining(alg, teacher, None, seed=12)
+  obs = TensorDict({"actor": torch.zeros(2, 93)}, batch_size=[2])
+  torch.testing.assert_close(supervisor.collect_action(obs, 0.0), student)
+  torch.testing.assert_close(supervisor.labels[0], label)
+  teacher.assert_called_once_with(obs)
 
 
 def test_staged_handoff_backtracks_only_actor(synthetic_motion):  # noqa: F811

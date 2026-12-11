@@ -1,7 +1,6 @@
 """Budgeted supervised phases before the strictly on-policy staged update."""
 
 from enum import IntEnum
-from itertools import chain
 
 import torch
 from tensordict import TensorDict
@@ -53,14 +52,13 @@ def rollout_action(
 
 
 def configure_staged_parameters(alg: BlindAuxPPO, phase: TrainingPhase) -> None:
-  cal = phase == TrainingPhase.CALIBRATION
   ppo = phase == TrainingPhase.PPO
-  alg.core.experts.requires_grad_(cal)
-  alg.core.expert_projection.requires_grad_(cal)
-  alg.core.trunk.requires_grad_(cal or (ppo and alg.options.staged_trunk_lr_scale > 0))
-  alg.core.residual.requires_grad_(not cal)
-  # The calibrated controller consumes these same normalized features in DAgger.
-  alg.adapt_actor_normalizer = cal
+  alg.core.experts.requires_grad_(False)
+  alg.core.expert_projection.requires_grad_(False)
+  alg.core.trunk.requires_grad_(ppo and alg.options.staged_trunk_lr_scale > 0)
+  alg.core.residual.requires_grad_(phase != TrainingPhase.CALIBRATION)
+  # Preserve the source controller's input transform along with its weights.
+  alg.adapt_actor_normalizer = False
 
 
 class StagedTraining:
@@ -70,8 +68,7 @@ class StagedTraining:
     self, alg: BlindAuxPPO, teacher: BlindActor, oracle: BlindActor | None, seed: int
   ):
     self.alg = alg
-    self.teacher = teacher
-    self.oracle = oracle
+    self.labeler = teacher if oracle is None else oracle
     storage = alg.storage.actions
     self.labels = torch.empty_like(storage)
     self.label_stats = FrozenRolloutNormalizer(29, epsilon=1e-4).to(storage.device)
@@ -83,49 +80,40 @@ class StagedTraining:
     distribution_params = self.alg.transition.distribution_params
     assert distribution_params is not None
     student = distribution_params[0]
-    target = self.teacher(obs)
+    target = self.labeler(obs)
     self.labels[self.alg.storage.step].copy_(target)
     self.label_stats.accumulate(target)
     if probability > 0:
-      control = target if self.oracle is None else self.oracle(obs)
       draw = torch.rand(
         (student.shape[0], 1), generator=self.rng, device=student.device
       )
-      student = torch.where(draw < probability, control, student)
+      student = torch.where(draw < probability, target, student)
     self.alg.transition.actions = student
     return student
 
   def reset(self, dones: torch.Tensor) -> None:
-    self.teacher.reset(dones)
-    if self.oracle is not None:
-      self.oracle.reset(dones)
+    self.labeler.reset(dones)
 
   def update(self, phase: TrainingPhase) -> dict[str, float]:
     alg = self.alg
     staged = alg.core.arm == "staged"
-    calibration = phase == TrainingPhase.CALIBRATION
+    localization_only = staged and phase == TrainingPhase.CALIBRATION
     warm_critic = staged and phase == TrainingPhase.STUDENT_DAGGER
     train_parameters = [p for p in alg.actor_parameters if p.requires_grad]
-    imitation_parameters = []
-    if staged:
-      core = alg.core
-      modules = (
-        (core.experts, core.expert_projection, core.trunk)
-        if calibration
-        else (core.residual,)
-      )
-      imitation_parameters = list(chain.from_iterable(m.parameters() for m in modules))
-      imitation_ids = {id(p) for p in imitation_parameters}
-      train_parameters = [p for p in train_parameters if id(p) not in imitation_ids]
+    imitation_parameters = (
+      list(alg.core.residual.parameters()) if staged and not localization_only else []
+    )
+    imitation_ids = {id(p) for p in imitation_parameters}
+    train_parameters = [p for p in train_parameters if id(p) not in imitation_ids]
     totals = []
     localization = self.labels.new_zeros(7, dtype=torch.float64)
     for epoch in range(alg.num_learning_epochs):
       for rows in alg.blocks():
-        mean, h = alg.replay(
-          rows, calibration=calibration, detach_residual=staged and not calibration
-        )
-        error = (mean - self.labels[:, rows]) / (self.label_stats.std + 1e-4)
-        imitation = F.smooth_l1_loss(error, torch.zeros_like(error))
+        mean, h = alg.replay(rows, detach_residual=staged)
+        imitation = mean.new_zeros(())
+        if not localization_only:
+          error = (mean - self.labels[:, rows]) / (self.label_stats.std + 1e-4)
+          imitation = F.smooth_l1_loss(error, torch.zeros_like(error))
         auxiliary = alg.auxiliary(rows, h)
         weight = 1.0 if staged else alg.options.aux_weight
         value_loss = imitation.new_zeros(())

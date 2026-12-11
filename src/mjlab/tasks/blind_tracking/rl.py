@@ -58,6 +58,17 @@ class BlindOptions:
   detach_explicit: bool = False
   graft: str | None = None
   staged_trunk_lr_scale: float = 0.1
+  hierarchy_nonlinear: bool = True
+
+  def match_checkpoint_hierarchy(self, checkpoint: dict) -> None:
+    if self.arm == "staged":
+      self.hierarchy_nonlinear = (
+        "core.hierarchy.clip_proj.weight" in checkpoint["actor_state_dict"]
+      )
+    elif self.arm == "hier-time":
+      self.hierarchy_nonlinear = (
+        "hierarchy.clip_proj.weight" in checkpoint["aux_state_dict"]
+      )
 
 
 @dataclass
@@ -90,6 +101,7 @@ class BlindActor(nn.Module):
       include_nav=options.include_nav,
       detach_explicit=options.detach_explicit,
       graft=options.graft,
+      hierarchy_nonlinear=options.hierarchy_nonlinear,
     )
     self.distribution = GaussianDistribution(29)
     self.state: MemoryState = {}
@@ -255,7 +267,13 @@ class BlindAuxPPO(PPO):
     width = 40 if options.include_nav else 36
     arm = options.arm
     has_memory = self.core.memory_mode is not None
-    self.aux = AuxiliaryHeads(arm, self.core.seconds, width, has_memory).to(device)
+    self.aux = AuxiliaryHeads(
+      arm,
+      self.core.seconds,
+      width,
+      has_memory,
+      hierarchy_nonlinear=options.hierarchy_nonlinear,
+    ).to(device)
     self.ref_targets = None
     if arm == "future-pose":
       self.ref_targets = ReferenceTargets(motion(env.unwrapped), 12, (5, 15))
@@ -434,7 +452,6 @@ class BlindAuxPPO(PPO):
     self,
     rows: slice,
     *,
-    calibration: bool = False,
     detach_residual: bool = False,
   ):
     obs = cast(TensorDict, self.data[:, rows])
@@ -445,7 +462,6 @@ class BlindAuxPPO(PPO):
       state,
       self.evictions[:, rows],
       odom_poses=None if self.odom_poses is None else self.odom_poses[:, rows],
-      calibration=calibration,
       detach_residual=detach_residual,
     )
 
@@ -457,14 +473,11 @@ class BlindAuxPPO(PPO):
     evictions: torch.Tensor,
     *,
     odom_poses: torch.Tensor | None = None,
-    calibration: bool = False,
     detach_residual: bool = False,
   ):
     core = self.core
     raw = observation(obs, "actor")
     ref = self.blind_actor.reference(obs)
-    if calibration and core.arm == "staged":
-      ref = observation(obs, "reference")
     normalized = core.normalizer(raw)
     prop = normalized
     if core.has_history:
@@ -507,7 +520,7 @@ class BlindAuxPPO(PPO):
         state = core.reset_state(state, dones[step])
       staged = torch.stack(clips), torch.stack(frames)
     mean, _, features = core.action_features(
-      prop, h, ref, staged, calibration=calibration, detach_residual=detach_residual
+      prop, h, ref, staged, detach_residual=detach_residual
     )
     if staged is not None:
       features = torch.cat(

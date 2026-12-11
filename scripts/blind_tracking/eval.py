@@ -443,8 +443,10 @@ def main() -> None:
     clip["sha256"] for clip in source["clips"]
   ] != [clip["sha256"] for clip in run["motion"]["clips"]]:
     raise ValueError("The motion data differ from the training manifest")
-  model = BlindActor(BlindOptions(**run["options"])).cuda().eval()
   checkpoint = torch.load(args.run / "final.pt", weights_only=True)
+  options = BlindOptions(**run["options"])
+  options.match_checkpoint_hierarchy(checkpoint)
+  model = BlindActor(options).cuda().eval()
   model.load_state_dict(checkpoint["actor_state_dict"])
   core = model.core
   aux = (
@@ -453,6 +455,7 @@ def main() -> None:
       core.seconds,
       40 if core.include_nav else 36,
       core.memory_mode is not None,
+      hierarchy_nonlinear=options.hierarchy_nonlinear,
     )
     .cuda()
     .eval()

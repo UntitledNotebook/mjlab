@@ -137,21 +137,36 @@ class CoordinateHead(nn.Module):
 
 
 class HierarchicalHead(nn.Module):
-  def __init__(self, seconds: int):
+  def __init__(self, seconds: int, *, nonlinear: bool = True):
     super().__init__()
+    self.nonlinear = nonlinear
     self.clip = nn.Linear(512, 9)
     self.seconds = nn.Linear(512, seconds)
     self.frames = nn.Linear(512, 50)
     self.clip_context = nn.Embedding(9, 512)
     self.second_context = nn.Embedding(seconds, 512)
+    if nonlinear:
+      self.clip_proj = nn.Linear(512, 512)
+      self.sec_proj = nn.Linear(512, 512)
+      self.second_norm = nn.LayerNorm(512)
+      self.frame_norm = nn.LayerNorm(512)
+
+  def _clip_features(self, h: torch.Tensor, clip: torch.Tensor) -> torch.Tensor:
+    if self.nonlinear:
+      return F.elu(self.second_norm(self.clip_proj(h) + self.clip_context(clip)))
+    return h + self.clip_context(clip)
 
   def second_logits(self, h: torch.Tensor, clip: torch.Tensor) -> torch.Tensor:
-    return self.seconds(h + self.clip_context(clip))
+    return self.seconds(self._clip_features(h, clip))
 
   def frame_logits(
     self, h: torch.Tensor, clip: torch.Tensor, seconds: torch.Tensor
   ) -> torch.Tensor:
-    return self.frames(h + self.clip_context(clip) + self.second_context(seconds))
+    features = self._clip_features(h, clip)
+    context = self.second_context(seconds)
+    if self.nonlinear:
+      return self.frames(F.elu(self.frame_norm(self.sec_proj(features) + context)))
+    return self.frames(features + context)
 
   def phase_mode(
     self, h: torch.Tensor, clip: torch.Tensor
@@ -217,6 +232,7 @@ class PolicyCore(nn.Module):
     include_nav: bool = False,
     detach_explicit: bool = False,
     graft: str | None = None,
+    hierarchy_nonlinear: bool = True,
   ):
     super().__init__()
     self.arm = arm
@@ -269,7 +285,7 @@ class PolicyCore(nn.Module):
       self.residual = nn.Linear(512, 512, bias=False)
       nn.init.zeros_(self.residual.weight)
     if arm == "staged":
-      self.hierarchy = HierarchicalHead(self.seconds)
+      self.hierarchy = HierarchicalHead(self.seconds, nonlinear=hierarchy_nonlinear)
       self.belief_update = nn.Linear(512, 9, bias=False)
       self.pace_gate = nn.Linear(512, 1)
       nn.init.zeros_(self.belief_update.weight)
@@ -364,7 +380,6 @@ class PolicyCore(nn.Module):
     *,
     intervention: str = "none",
     offset: int = 0,
-    calibration: bool = False,
     detach_residual: bool = False,
   ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     arm = self.arm
@@ -372,7 +387,7 @@ class PolicyCore(nn.Module):
     if arm == "t0":
       x = torch.cat((x, self.geometry_normalizer(reference)), -1)
     elif arm in ("moe-t1", "staged"):
-      if arm == "staged" and not calibration:
+      if arm == "staged":
         assert staged is not None
         clip, frame = staged
       else:
@@ -381,7 +396,7 @@ class PolicyCore(nn.Module):
       extra = self.expert_projection(
         self.experts(clip, frame.unsqueeze(-1) / self.scope_frames)
       )
-      if arm == "staged" and not calibration and intervention != "zero-residual":
+      if arm == "staged" and intervention != "zero-residual":
         extra = extra + self.residual(h.detach() if detach_residual else h)
     elif arm in ("spec-t1", "explicit", "hybrid"):
       if arm == "spec-t1":
@@ -478,7 +493,6 @@ class PolicyCore(nn.Module):
     reference: torch.Tensor,
     intervention: str = "none",
     offset: int = 0,
-    calibration: bool = False,
   ):
     prop, h, staged, state, slot = self.observe(x, state, intervention=intervention)
     action, latent, h = self.action_features(
@@ -488,7 +502,6 @@ class PolicyCore(nn.Module):
       staged,
       intervention=intervention,
       offset=offset,
-      calibration=calibration,
     )
     return action, latent, h, state, slot
 

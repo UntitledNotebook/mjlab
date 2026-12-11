@@ -37,6 +37,9 @@ Fixed
 - Trained staged localization independently of action imitation, froze the
   calibrated controller through DAgger, and stabilized the transition to PPO
   with critic warmup, lower initial exploration, and a first-update KL bound.
+- Added nonlinear clip and second conditioning to the hierarchical timing head.
+  Staged calibration now trains only the localizer on the source MoE-T1's
+  rollouts, and DAgger uses that frozen controller's actions as residual labels.
 
 Version 1.6.0 (August 8, 2026)
 ------------------------------

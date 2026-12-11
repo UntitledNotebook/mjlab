@@ -190,6 +190,11 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
     args.graft,
     args.staged_trunk_lr_scale,
   )
+  checkpoint = checkpoint_path(args.resume) if args.resume else None
+  if checkpoint is not None and args.arm in ("staged", "hier-time"):
+    options.match_checkpoint_hierarchy(
+      torch.load(checkpoint, map_location="cpu", weights_only=True, mmap=True)
+    )
   runner_cfg = make_runner_cfg(options)
   runner_cfg.seed = seed
   runner_cfg.num_steps_per_env = steps
@@ -211,6 +216,7 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
     fingerprints = motion_digests(command.motion_file)
   digest = fingerprints["sha256"]
   supervisor = None
+  oracle = None
   if has_supervision:
     teacher = load_source(args.teacher, "t0", args.task, device, digest)
     if args.arm == "t0-latent":
@@ -221,11 +227,6 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
         if staged
         else None
       )
-      if oracle is not None:
-        for name in ("experts", "expert_projection", "trunk", "normalizer"):
-          getattr(alg.core, name).load_state_dict(
-            getattr(oracle.core, name).state_dict()
-          )
       supervisor = StagedTraining(
         alg,
         teacher,
@@ -233,8 +234,7 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
         independent_seed(args.seed, rank, "dagger"),
       )
   start = 0
-  if args.resume:
-    checkpoint = checkpoint_path(args.resume)
+  if checkpoint is not None:
     load_cfg = (
       None
       if not args.graft
@@ -255,6 +255,9 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
     raise ValueError(
       "Resume checkpoint already meets the requested total update budget"
     )
+  if oracle is not None and training_phase(start - 1, iterations) != TrainingPhase.PPO:
+    for name in ("experts", "expert_projection", "trunk", "normalizer"):
+      getattr(alg.core, name).load_state_dict(getattr(oracle.core, name).state_dict())
   if world_size > 1:
     alg.broadcast_parameters()
   alg.train_mode()
