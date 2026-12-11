@@ -208,6 +208,84 @@ class SlowMemory(nn.Module):
       )
     return module(*inputs)
 
+  def replay_sequence(
+    self,
+    x: torch.Tensor,
+    dones: torch.Tensor,
+    state: MemoryState,
+    evictions: torch.Tensor,
+    odom_poses: torch.Tensor | None,
+  ) -> torch.Tensor:
+    """Batch successive slow ticks across independent environment rows."""
+    steps, batch = x.shape[:2]
+    time = torch.arange(steps, device=x.device)[:, None]
+    reset = F.pad(dones[:-1, :, 0].bool(), (0, 0, 1, 0))
+    start = torch.where(reset, time, 0).cummax(0).values
+    age = time - start + torch.where(start == 0, state["slow_age"], 0)
+    ticks = age.remainder(5) == 0
+
+    # Different environments can take their next slow tick together. Each
+    # environment's own tick order, reset, and eviction are preserved.
+    ordinal = ticks.cumsum(0) - 1
+    t, env = ticks.nonzero(as_tuple=True)
+    wave = ordinal[t, env]
+    order = wave.argsort(stable=True)
+    t, env = t[order], env[order]
+    sizes = wave.bincount().tolist()
+    chunks = torch.cat((state["slow_chunk"][:, 1:].transpose(0, 1), x), dim=0)
+    chunks = chunks.unfold(0, 5, 1).transpose(-1, -2)
+
+    names = (
+      ("slow_gru",)
+      if self.mode == "dual"
+      else (
+        "bank",
+        "bank_ticks",
+        "bank_valid",
+        "bank_scores",
+        "bank_pose",
+      )
+    )
+    # Gathered tick rows have independent storage for backward. The bank, its
+    # scores, and pose tags are detached and can be written into a private copy.
+    persistent = {name: state[name].clone() for name in names}
+    readouts = []
+    for times, rows in zip(t.split(sizes), env.split(sizes), strict=True):
+      reset_rows = reset[times, rows]
+      tick_input = {}
+      for name, value in persistent.items():
+        previous = value[rows]
+        if name == "slow_gru":
+          previous = torch.where(reset_rows[:, None], 0.0, previous)
+        else:
+          reset_shape = (-1,) + (1,) * (previous.ndim - 1)
+          previous.masked_fill_(reset_rows.reshape(reset_shape), 0)
+        tick_input[name] = previous
+      tick_age = age[times, rows]
+      valid = tick_age[:, None] >= torch.arange(4, -1, -1, device=x.device)
+      tick_input["slow_age"] = tick_age
+      tick_input["slow_chunk"] = torch.where(valid[..., None], chunks[times, rows], 0.0)
+      if self.mode == "odom":
+        assert odom_poses is not None
+        tick_input["odom_pose"] = odom_poses[times, rows].detach()
+      updated, _ = self._tick(tick_input, evictions[times, rows], "none")
+      readouts.append(updated["slow_readout"])
+      for name, value in persistent.items():
+        if name == "slow_gru":
+          persistent[name] = value.index_copy(0, rows, updated[name])
+        else:
+          value.index_copy_(0, rows, updated[name])
+
+    # A short block can end before the first tick in every row.
+    if not readouts:
+      return state["slow_readout"][None].expand(steps, -1, -1)
+    table = x.new_zeros((steps * batch, 128)).index_copy_(
+      0, t * batch + env, torch.cat(readouts)
+    )
+    table = torch.cat((state["slow_readout"], table), dim=0)
+    latest = torch.where(ticks, time + 1, 0).cummax(0).values
+    return table[latest * batch + torch.arange(batch, device=x.device)]
+
   def forward(
     self,
     x: torch.Tensor,

@@ -291,6 +291,7 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
     write_manifest(manifest_path, manifest)
     print(f"Run directory {log_dir}", flush=True)
   exposure = torch.zeros(6, 9, device=device, dtype=torch.long)
+  motion_term = motion(env)
   last_phase = None
   torch.cuda.reset_peak_memory_stats()
   for iteration in range(start, iterations):
@@ -311,6 +312,8 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
     last_phase = phase
     probability = oracle_probability(phase, iteration, iterations) if staged else 0.0
     t0 = time.perf_counter()
+    rollout_exposure = torch.zeros_like(exposure)
+    position_stats = torch.zeros(2, device=device, dtype=torch.float64)
     with torch.no_grad():
       for _ in range(steps):
         actions = rollout_action(alg, supervisor, phase, obs, probability)
@@ -327,7 +330,7 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
           env.reset_time_outs,
         )
         for counts, mask in zip(
-          exposure,
+          rollout_exposure,
           (
             torch.ones_like(done),
             age == 0,
@@ -339,8 +342,23 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
           strict=True,
         ):
           counts.scatter_add_(0, clip, mask.long())
+        position_error = motion_term.last_step_body_pos_error
+        finite = position_error.isfinite()
+        position_stats[0] += torch.where(finite, position_error, 0.0).sum()
+        position_stats[1] += finite.sum()
       if phase == TrainingPhase.PPO:
         alg.compute_returns(obs)
+    exposure += rollout_exposure
+    rollout_stats = torch.cat(
+      (
+        alg.storage.rewards.sum(dtype=torch.float64).reshape(1),
+        alg.storage.dones.sum(dtype=torch.float64).reshape(1),
+        position_stats,
+        rollout_exposure[3:].sum(dim=1).double(),
+      )
+    )
+    if world_size > 1:
+      dist.all_reduce(rollout_stats)
     torch.cuda.synchronize()
     collection = time.perf_counter() - t0
     t1 = time.perf_counter()
@@ -352,16 +370,24 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
     torch.cuda.synchronize()
     learning = time.perf_counter() - t1
     if rank == 0:
+      reward, dones, pos_sum, pos_count, fails, ends, timeouts = rollout_stats.tolist()
       peak = torch.cuda.max_memory_allocated()
+      transitions = global_envs * steps
       record = {
         "update": iteration + 1,
         "phase": phase.name,
         "teacher_probability": probability,
         "collect_s": collection,
         "learn_s": learning,
-        "transitions_per_s": global_envs * steps / (collection + learning),
+        "transitions_per_s": transitions / (collection + learning),
         "peak_allocated_bytes": peak,
         "peak_reserved_bytes": torch.cuda.max_memory_reserved(),
+        "mean_step_reward": reward / transitions,
+        "mean_ep_len_steps": transitions / max(dones, 1),
+        "local_body_pos_err_cm": 100 * pos_sum / max(pos_count, 1),
+        "fail_count": int(fails),
+        "end_count": int(ends),
+        "timeout_count": int(timeouts),
         **scalars,
       }
       manifest["metrics"].append(record)
@@ -379,6 +405,7 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
         runner.save(str(log_dir / "staged-80pct.pt"))
       if (iteration + 1) % runner_cfg.save_interval == 0:
         runner.save(str(log_dir / f"model_{iteration + 1}.pt"))
+      if (iteration + 1) % 25 == 0 or (iteration + 1) % runner_cfg.save_interval == 0:
         write_manifest(manifest_path, manifest)
 
   if world_size > 1:

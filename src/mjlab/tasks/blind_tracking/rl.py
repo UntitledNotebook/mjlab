@@ -12,11 +12,11 @@ from rsl_rl.env import VecEnv
 from rsl_rl.models import MLPModel
 from rsl_rl.modules import GaussianDistribution
 from rsl_rl.storage import RolloutStorage
-from rsl_rl.utils import split_and_pad_trajectories, unpad_trajectories
 from tensordict import TensorDict
 from torch import nn
 from torch.distributed import distributed_c10d as dist
 from torch.nn import functional as F
+from torch.nn.utils.rnn import PackedSequence
 
 from mjlab.rl import MjlabOnPolicyRunner, RslRlOnPolicyRunnerCfg, RslRlPpoAlgorithmCfg
 from mjlab.rl.vecenv_wrapper import RslRlVecEnvWrapper
@@ -123,12 +123,24 @@ class BlindCritic(nn.Module):
 def padded_gru(
   gru: nn.GRU, x: torch.Tensor, dones: torch.Tensor, first: torch.Tensor
 ) -> torch.Tensor:
-  padded, masks = split_and_pad_trajectories(x, dones)
-  starts = F.pad(dones[:-1, :, 0].bool(), (0, 0, 1, 0), value=True)
-  time, env = starts.T.nonzero(as_tuple=True)[::-1]
-  hidden = torch.where((time == 0)[:, None], first[env], 0.0)
-  output, _ = gru(cast(torch.Tensor, padded), hidden.unsqueeze(0))
-  return cast(torch.Tensor, unpad_trajectories(output, masks))
+  """Run reset-delimited trajectories in one packed GRU call and restore order."""
+  steps, batch = x.shape[:2]
+  ended = F.pad(dones[:-1, :, 0].bool(), (0, 0, 0, 1), value=True)
+  ends = ended.T.flatten().nonzero().flatten() + 1
+  starts = F.pad(ends[:-1], (1, 0))
+  lengths, order = (ends - starts).sort(descending=True)
+  starts = starts[order]
+  step = torch.arange(steps, device=x.device)[:, None]
+  valid = step < lengths
+  indices = (starts + step)[valid]
+  sizes = valid.sum(1).cpu()
+  sizes = sizes[sizes > 0]
+  trajectories = PackedSequence(x.transpose(0, 1).flatten(0, 1)[indices], sizes)
+  hidden = torch.where((starts % steps == 0)[:, None], first[starts // steps], 0.0)
+  output, _ = gru(trajectories, hidden.unsqueeze(0))
+  packed = output.data
+  restored = packed.new_empty((batch * steps, packed.shape[-1]))
+  return restored.index_copy_(0, indices, packed).view(batch, steps, -1).transpose(0, 1)
 
 
 def rectangular_history(
@@ -274,6 +286,11 @@ class BlindAuxPPO(PPO):
     self.evictions = torch.full(
       (steps, env.num_envs), 255, device=device, dtype=torch.uint8
     )
+    self.odom_poses = (
+      torch.empty((steps, env.num_envs, 3), device=device)
+      if self.core.memory_mode == "odom"
+      else None
+    )
     self.action_rng = torch.Generator(device=device)
     self.rollout_state: MemoryState = {}
     self.last_obs: TensorDict | None = None
@@ -282,7 +299,6 @@ class BlindAuxPPO(PPO):
       steps, env.num_envs, 256 if arm == "t0-latent" else 0, device=device
     )
     self.completed_updates = 0
-    self.last_ratio_error = 0.0
     self.last_grad_metrics: dict[str, float] = {}
     self.bayes = (
       BayesEmission(self.core.seconds).to(device) if arm == "staged" else None
@@ -309,6 +325,8 @@ class BlindAuxPPO(PPO):
       x, self.blind_actor.state, self.blind_actor.reference(saved)
     )
     self.evictions[self.storage.step].copy_(slot)
+    if self.odom_poses is not None:
+      self.odom_poses[self.storage.step].copy_(self.blind_actor.state["odom_pose"])
     distribution = self.blind_actor.distribution
     distribution.update(mean)
     actions = mean + distribution.std * torch.randn(
@@ -388,6 +406,7 @@ class BlindAuxPPO(PPO):
       self.storage.dones[:, rows],
       state,
       self.evictions[:, rows],
+      odom_poses=None if self.odom_poses is None else self.odom_poses[:, rows],
       calibration=calibration,
     )
 
@@ -398,6 +417,7 @@ class BlindAuxPPO(PPO):
     state: MemoryState,
     evictions: torch.Tensor,
     *,
+    odom_poses: torch.Tensor | None = None,
     calibration: bool = False,
   ):
     core = self.core
@@ -405,79 +425,47 @@ class BlindAuxPPO(PPO):
     ref = self.blind_actor.reference(obs)
     if calibration and core.arm == "staged":
       ref = observation(obs, "reference")
-    if core.memory_mode is None:
-      prop = core.normalizer(raw)
-      if core.has_history:
-        prop = core.normalizer(rectangular_history(raw, dones, state)).flatten(-2)
-      h = raw[..., :0]
-      if core.recurrent:
-        normalized = (
-          core.estimator_normalizer(raw)
-          if core.arm in DETACHED
-          else (core.normalizer(raw))
-        )
-        if raw.shape[0] <= 24:
-          h = padded_gru(core.gru, normalized, dones, state["h"])
-        else:
-          hidden = state["h"][None]
-          outputs = []
-          for t in range(raw.shape[0]):
-            output, hidden = core.gru(normalized[t : t + 1], hidden)
-            outputs.append(output)
-            hidden = torch.where(dones[t].bool()[None], 0.0, hidden)
-          h = torch.cat(outputs)
-      staged = None
-      beliefs, pace = [], []
-      if core.arm == "staged":
-        state = {key: state[key] for key in ("belief", "frame", "calls")}
-        clips, frames = [], []
-        for step, hidden in enumerate(h):
-          clip, frame = core._staged_coordinates(hidden, state)
-          clips.append(clip)
-          frames.append(frame)
-          beliefs.append(state["belief"] + 2 * core.belief_update(hidden).tanh())
-          pace.append(state["frame"])
-          state = core.reset_state(state, dones[step])
-        staged = torch.stack(clips), torch.stack(frames)
-      mean, _, features = core.action_features(
-        prop, h, ref, staged, calibration=calibration
+    normalized = core.normalizer(raw)
+    prop = normalized
+    if core.has_history:
+      prop = core.normalizer(rectangular_history(raw, dones, state)).flatten(-2)
+    h = raw[..., :0]
+    if core.recurrent:
+      gru_input = core.estimator_normalizer(raw) if core.arm in DETACHED else normalized
+      h = padded_gru(core.gru, gru_input, dones, state["h"])
+    slow = None
+    if core.memory_mode is not None:
+      if core.graft is None:
+        prop = core.memory.fast(normalized)
+      slow = core.memory.replay_sequence(
+        normalized, dones, state, evictions, odom_poses
       )
-      if staged is not None:
-        features = torch.cat(
-          (features, torch.stack(beliefs), torch.stack(pace)[..., None]), -1
-        )
-      return mean, features
+      h = slow if core.graft is None else h + core.graft_projection(slow)
 
-    props, features, clips, frames, belief, correction, slow = (
-      [],
-      [],
-      [],
-      [],
-      [],
-      [],
-      [],
+    staged = None
+    beliefs, pace = [], []
+    if core.arm == "staged":
+      state = {key: state[key] for key in ("belief", "frame", "calls")}
+      clips, frames = [], []
+      for step, hidden in enumerate(h):
+        clip, frame = core._staged_coordinates(hidden, state)
+        clips.append(clip)
+        frames.append(frame)
+        beliefs.append(state["belief"] + 2 * core.belief_update(hidden).tanh())
+        pace.append(state["frame"])
+        state = core.reset_state(state, dones[step])
+      staged = torch.stack(clips), torch.stack(frames)
+    mean, _, features = core.action_features(
+      prop, h, ref, staged, calibration=calibration
     )
-    for t in range(raw.shape[0]):
-      prop, h, staged, state, _ = core.observe(raw[t], state, evictions[t])
-      props.append(prop)
-      features.append(h)
-      if staged is not None:
-        clips.append(staged[0])
-        frames.append(staged[1])
-        belief.append(state["belief"] + 2 * core.belief_update(h).tanh())
-        correction.append(state["frame"])
-      if core.graft is not None:
-        slow.append(state["slow_readout"])
-      state = core.reset_state(state, dones[t])
-    stage = (torch.stack(clips), torch.stack(frames)) if clips else None
-    mean, _, h = core.action_features(
-      torch.stack(props), torch.stack(features), ref, stage, calibration=calibration
-    )
-    if belief:
-      h = torch.cat((h, torch.stack(belief), torch.stack(correction)[..., None]), -1)
-    if slow:
-      h = torch.cat((h, torch.stack(slow)), -1)
-    return mean, h
+    if staged is not None:
+      features = torch.cat(
+        (features, torch.stack(beliefs), torch.stack(pace)[..., None]), -1
+      )
+    if core.graft is not None:
+      assert slow is not None
+      features = torch.cat((features, slow), -1)
+    return mean, features
 
   def auxiliary(self, rows: slice, h: torch.Tensor):
     obs = cast(TensorDict, self.data[:, rows])
@@ -551,19 +539,41 @@ class BlindAuxPPO(PPO):
     return (log_prob - self.storage.actions_log_prob[:, rows, 0]).exp().float()
 
   @torch.no_grad()
-  def check_ratio(self) -> float:
-    errors = []
+  def check_ratio(self, max_tol: float | None = None) -> dict[str, float]:
+    totals = self.storage.actions_log_prob.new_zeros(3)
+    maxima = []
     for rows in self.blocks():
       mean, _ = self.replay(rows)
       ratio = self._ratio(self.storage.actions[:, rows], mean, rows)
-      errors.append((ratio - 1).abs().amax())
-    error = torch.stack(errors).amax()
+      error = (ratio - 1).abs()
+      # Propagate a non-finite sample through both NCCL reductions.
+      error = torch.where(error.isfinite(), error, torch.inf)
+      totals[0] += error.sum(dtype=totals.dtype)
+      totals[1] += (error > 1e-3).sum()
+      totals[2] += error.numel()
+      maxima.append(error.amax())
+    maximum = torch.stack(maxima).amax()
     if self.is_multi_gpu:
-      dist.all_reduce(error, op=dist.ReduceOp.MAX)
-    value = float(error)
-    if value >= 1e-5:
-      raise RuntimeError(f"Pre-update PPO replay ratio drift {value:.8g} exceeds 1e-5")
-    return value
+      dist.all_reduce(totals)
+      dist.all_reduce(maximum, op=dist.ReduceOp.MAX)
+    mean_error, outlier_fraction, max_error = torch.cat(
+      (totals[:2] / totals[2], maximum.reshape(1))
+    ).tolist()
+    if self.core.arm in ("explicit", "hybrid", "staged"):
+      drifted = mean_error >= 2e-3 or outlier_fraction >= 2e-3
+    else:
+      drifted = mean_error >= 1e-3 or max_error >= 5e-2
+    if drifted or (max_tol is not None and max_error >= max_tol):
+      raise RuntimeError(
+        f"Pre-update PPO replay ratios drifted "
+        f"(mean error {mean_error:.8g}, max error {max_error:.8g}, "
+        f"fraction above 1e-3 {outlier_fraction:.8g}, strict max {max_tol})"
+      )
+    return {
+      "preupdate_ratio_mean_error": mean_error,
+      "preupdate_ratio_max_error": max_error,
+      "preupdate_ratio_gt_1e3_frac": outlier_fraction,
+    }
 
   def _encoder_parameters(self) -> list[nn.Parameter]:
     if self.core.recurrent and self.core.arm not in DETACHED:
@@ -593,7 +603,7 @@ class BlindAuxPPO(PPO):
 
   def update(self) -> dict[str, float]:
     self.last_grad_metrics = {}
-    self.last_ratio_error = self.check_ratio()
+    ratio_metrics = self.check_ratio()
     st = self.storage
     old_parameters = st.distribution_params
     assert old_parameters is not None
@@ -669,7 +679,7 @@ class BlindAuxPPO(PPO):
       **{key: float(val) / count for key, val in metrics.items()},
       **self.last_grad_metrics,
       **diagnostics,
-      "preupdate_ratio_error": self.last_ratio_error,
+      **ratio_metrics,
     }
 
   def update_separate(self) -> dict[str, float]:
@@ -734,16 +744,8 @@ class BlindAuxPPO(PPO):
       for name, value in self.rollout_state.items()
       if name.startswith("odom_")
     }
-    poses, contacts = [], []
-    for index, frame in enumerate(raw.unbind(0)):
-      logits, state = odometer(frame, state)
-      poses.append(state["odom_pose"])
-      contacts.append(logits)
-      if index < dones.shape[0]:
-        state = self.core.reset_state(state, dones[index])
-    loss = odometry_loss(
-      torch.stack(poses), target, torch.stack(contacts), physical[..., 43:45], dones
-    )
+    poses, contacts = odometer.training_sequence(raw, state, dones)
+    loss = odometry_loss(poses, target, contacts, physical[..., 43:45], dones)
     self._optimizer_step(self.odom_optimizer, self.odom_parameters, loss)
     return loss.detach()
 

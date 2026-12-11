@@ -2,6 +2,7 @@
 
 from dataclasses import asdict
 from datetime import timedelta
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -19,6 +20,7 @@ from mjlab.tasks.blind_tracking.env_cfg import EXCERPT_TASK, FULL_TASK, make_env
 from mjlab.tasks.blind_tracking.mdp import motion
 from mjlab.tasks.blind_tracking.policy import FrozenRolloutNormalizer
 from mjlab.tasks.blind_tracking.rl import (
+  BlindAuxPPO,
   BlindOptions,
   BlindTrackingRunner,
   make_runner_cfg,
@@ -80,12 +82,13 @@ def test_pre_step_clone_survives_terminal_auto_reset(synthetic_motion):  # noqa:
   env.close()
 
 
-def test_unpadded_recurrent_outputs_match_rectangular_order():
+@pytest.mark.parametrize("steps", (7, 192))
+def test_unpadded_recurrent_outputs_match_rectangular_order(steps):
   torch.manual_seed(14)
   gru = nn.GRU(5, 9)
-  x = torch.randn(7, 4, 5)
+  x = torch.randn(steps, 4, 5)
   initial = torch.randn(4, 9)
-  dones = torch.zeros(7, 4, 1, dtype=torch.uint8)
+  dones = torch.zeros(steps, 4, 1, dtype=torch.uint8)
   dones[0, 2] = dones[1, 0] = dones[4, 1] = 1
   expected = []
   hidden = initial[None]
@@ -130,26 +133,65 @@ def test_distributed_welford_and_zero_count_participation(tmp_path):
 
 @pytest.mark.parametrize("task", (EXCERPT_TASK, FULL_TASK))
 def test_train_resume_and_frozen_rollout_ratio(task, synthetic_motion, tmp_path):  # noqa: F811
-  first = runner(task)
+  first = runner(task, "blind")
   alg = first.blind_algorithm
   collect(first)
   assert alg.core.normalizer.count.item() == 0
-  assert alg.update()["preupdate_ratio_error"] < 1e-5
+  assert alg.check_ratio(max_tol=1e-5)["preupdate_ratio_max_error"] < 1e-5
+  assert alg.update()["preupdate_ratio_max_error"] < 1e-5
   before = alg.core.normalizer.count.item()
   assert before == 8 * 4
   path = tmp_path / "resume.pt"
   first.save(str(path))
   first.env.close()
-  second = runner(task)
+  second = runner(task, "blind")
   second.load(str(path), map_location=second.device)
   restored = second.blind_algorithm
   assert restored.completed_updates == 1
   collect(second)
   assert restored.core.normalizer.count.item() == before
-  assert restored.update()["preupdate_ratio_error"] < 1e-5
+  assert restored.update()["preupdate_ratio_max_error"] < 1e-5
   assert restored.completed_updates == 2
   assert restored.core.normalizer.count.item() == 2 * before
   second.env.close()
+
+
+def test_ratio_guard_allows_isolated_hybrid_argmax_flip():
+  ratio = torch.full((24, 4096), 1.0 + 7.8e-7)
+  ratio[0, 0] = 1.3716
+  alg = Mock()
+  alg.storage = SimpleNamespace(
+    actions_log_prob=torch.zeros(1, dtype=torch.float64), actions=ratio
+  )
+  alg.blocks.return_value = [slice(i, i + 1024) for i in range(0, 4096, 1024)]
+  alg.replay.return_value = None, None
+  alg._ratio.side_effect = lambda actions, mean, rows: ratio[:, rows]
+  alg.is_multi_gpu = False
+  alg.core.arm = "hybrid"
+  metrics = BlindAuxPPO.check_ratio(alg)
+  assert metrics["preupdate_ratio_max_error"] == pytest.approx(0.3716)
+  assert metrics["preupdate_ratio_gt_1e3_frac"] == pytest.approx(1 / ratio.numel())
+  assert metrics["preupdate_ratio_mean_error"] < 5e-6
+  with pytest.raises(RuntimeError, match="strict max"):
+    BlindAuxPPO.check_ratio(alg, max_tol=1e-5)
+  ratio[0, :200] = 1.1
+  with pytest.raises(RuntimeError, match="fraction above"):
+    BlindAuxPPO.check_ratio(alg)
+  ratio.fill_(1)
+  ratio[0, 0] = torch.nan
+  with pytest.raises(RuntimeError, match="max error inf"):
+    BlindAuxPPO.check_ratio(alg)
+
+  alg.core.arm = "spec-t1"
+  ratio.fill_(1)
+  ratio[0, 0] = 1.00002
+  assert BlindAuxPPO.check_ratio(alg)["preupdate_ratio_max_error"] > 1e-5
+  ratio[0, 0] = 1.051
+  with pytest.raises(RuntimeError, match="max error"):
+    BlindAuxPPO.check_ratio(alg)
+  ratio.fill_(1.0011)
+  with pytest.raises(RuntimeError, match="mean error"):
+    BlindAuxPPO.check_ratio(alg)
 
 
 def test_staged_budget_keeps_teacher_out_of_on_policy_ppo():

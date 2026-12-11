@@ -268,6 +268,11 @@ class BlindTrackingMotion(CommandTerm):
       self._cached_step = step
     return self._step_errors
 
+  @property
+  def last_step_body_pos_error(self) -> torch.Tensor:
+    """Per-environment position error evaluated by rewards before auto-reset."""
+    return self._step_errors["body_pos"].mean(-1)
+
   def _uniform(self, shape: tuple[int, ...], *, jitter: bool = False) -> torch.Tensor:
     return torch.rand(
       shape, device=self.device, generator=self.jitter_rng if jitter else self.rng

@@ -146,19 +146,24 @@ class Odometer(nn.Module):
       "odom_seen": x.new_zeros((x.shape[0],), dtype=torch.bool),
     }
 
+  def _kinematics(
+    self, x: torch.Tensor
+  ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    gyro = x[..., 3:6]
+    tilt = tilt_from_gravity(x[..., :3])
+    q = x[..., 6:35].scatter_add(
+      -1,
+      self.kinematics.joint_indices.flatten().expand(*x.shape[:-1], -1),
+      self.standing.repeat(2).expand(*x.shape[:-1], -1),
+    )
+    feet_body = self.kinematics(q)
+    feet = quat_apply(tilt.unsqueeze(-2).expand(*tilt.shape[:-1], 2, 4), feet_body)
+    return gyro, tilt, feet[..., :2]
+
   def forward(
     self, x: torch.Tensor, state: dict[str, torch.Tensor]
   ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-    gyro = x[:, 3:6]
-    tilt = tilt_from_gravity(x[:, :3])
-    q = x[:, 6:35]
-    q = q.scatter_add(
-      1,
-      self.kinematics.joint_indices.flatten().expand(x.shape[0], -1),
-      self.standing.repeat(2).expand(x.shape[0], -1),
-    )
-    feet_body = self.kinematics(q)
-    feet = quat_apply(tilt[:, None].expand(-1, 2, -1), feet_body)[..., :2]
+    gyro, tilt, feet = self._kinematics(x)
     seen = state["odom_seen"]
     last_tilt = torch.where(seen[:, None], state["odom_tilt"], tilt)
     delta = heading_step(last_tilt, state["odom_gyro"], gyro)
@@ -191,6 +196,103 @@ class Odometer(nn.Module):
       "odom_h": h,
       "odom_seen": torch.ones_like(seen),
     }
+
+  def training_sequence(
+    self,
+    x: torch.Tensor,
+    state: dict[str, torch.Tensor],
+    dones: torch.Tensor,
+  ) -> tuple[torch.Tensor, torch.Tensor]:
+    """Replay the differentiable odometer over an observation sequence."""
+    gyro, tilt, feet = self._kinematics(x)
+    seen = torch.cat((state["odom_seen"][None], ~dones), dim=0)
+    prev_tilt = torch.cat((state["odom_tilt"][None], tilt[:-1]), dim=0)
+    prev_gyro = torch.cat((state["odom_gyro"][None], gyro[:-1]), dim=0)
+    delta = torch.where(seen, heading_step(prev_tilt, prev_gyro, gyro), 0.0)
+    prev_delta = torch.cat((state["odom_delta"][None], delta[:-1]), dim=0)
+    prev_feet = torch.cat((state["odom_feet"][None], feet[:-1]), dim=0)
+    contacts = self.contacts(x)
+    stance = contacts.sigmoid()
+    flight = (1 - stance).prod(dim=-1, keepdim=True)
+    foot_step = prev_feet - rotate_xy(delta[..., None], feet)
+    support = (stance[..., None] * foot_step).sum(-2)
+    denom = 1 + stance.prod(-1, keepdim=True)
+    # The last two GRU inputs depend on the displacement produced by the
+    # previous GRU step. Batch the independent input projections first.
+    weight = self.gru.weight_ih
+    input_gates = F.linear(torch.cat((x, stance), -1), weight[:, :-2], self.gru.bias_ih)
+    reset = F.pad(dones, (0, 0, 1, 0))
+    increments = _odometry_increments(
+      input_gates,
+      weight[:, -2:],
+      self.gru.weight_hh,
+      self.gru.bias_hh,
+      self.correction.weight,
+      self.correction.bias,
+      support,
+      flight,
+      denom,
+      -prev_delta,
+      seen,
+      reset,
+      state["odom_dxy"],
+      state["odom_h"],
+    )
+    time = torch.arange(x.shape[0], device=x.device)[:, None]
+    segment = torch.where(reset, time, 0).cummax(0).values
+    initial_pose = torch.where((segment == 0)[..., None], state["odom_pose"], 0.0)
+    yaw = wrap(initial_pose[..., 2] + _segment_sum(delta, segment))
+    previous_yaw = torch.cat((state["odom_pose"][None, :, 2], yaw[:-1]), dim=0)
+    world = rotate_xy(previous_yaw, increments)
+    position = initial_pose[..., :2] + _segment_sum(world, segment)
+    return torch.cat((position, yaw[..., None]), dim=-1), contacts
+
+
+def _segment_sum(value: torch.Tensor, segment: torch.Tensor) -> torch.Tensor:
+  prefix = value.cumsum(dim=0)
+  exclusive = torch.cat((torch.zeros_like(prefix[:1]), prefix[:-1]))
+  envs = torch.arange(value.shape[1], device=value.device)
+  return prefix - exclusive[segment, envs]
+
+
+@torch.jit.script
+def _odometry_increments(
+  input_gates: torch.Tensor,
+  displacement_weight: torch.Tensor,
+  hidden_weight: torch.Tensor,
+  hidden_bias: torch.Tensor | None,
+  correction_weight: torch.Tensor,
+  correction_bias: torch.Tensor | None,
+  support: torch.Tensor,
+  flight: torch.Tensor,
+  denom: torch.Tensor,
+  carry_angle: torch.Tensor,
+  seen: torch.Tensor,
+  reset: torch.Tensor,
+  displacement: torch.Tensor,
+  hidden: torch.Tensor,
+) -> torch.Tensor:
+  increments = []
+  carry_cos, carry_sin = carry_angle.cos(), carry_angle.sin()
+  for t in range(input_gates.shape[0]):
+    hidden = torch.where(reset[t, :, None], 0.0, hidden)
+    dx, dy = displacement.unbind(-1)
+    c, s = carry_cos[t], carry_sin[t]
+    carry = torch.stack((c * dx - s * dy, s * dx + c * dy), -1)
+    d0 = (support[t] + flight[t] * carry) / denom[t]
+    d0 = torch.where(seen[t, :, None], d0, 0.0)
+    inputs = input_gates[t] + F.linear(d0, displacement_weight)
+    ir, iz, inn = inputs.chunk(3, -1)
+    hr, hz, hn = F.linear(hidden, hidden_weight, hidden_bias).chunk(3, -1)
+    candidate = (inn + (ir + hr).sigmoid() * hn).tanh()
+    hidden = candidate + (iz + hz).sigmoid() * (hidden - candidate)
+    residual = F.linear(hidden, correction_weight, correction_bias).tanh()
+    displacement = (
+      d0 + (d0.norm(p=2, dim=-1, keepdim=True) + 0.01 * flight[t]) * residual
+    )
+    displacement = torch.where(seen[t, :, None], displacement, 0.0)
+    increments.append(displacement)
+  return torch.stack(increments)
 
 
 def relative_pose(anchor: torch.Tensor, point: torch.Tensor) -> torch.Tensor:

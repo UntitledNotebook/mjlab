@@ -2,6 +2,7 @@
 
 from pathlib import Path
 from typing import cast
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -125,9 +126,14 @@ def test_ppo_gradients_stop_at_odometry_state():
   assert all(parameter.grad is None for parameter in core.memory.odometer.parameters())
 
 
+@pytest.mark.parametrize("arm", ("mem-fifo", "mem-odom", "mem-dual"))
 @torch.no_grad()
-def test_lazy_replay_matches_live_state_and_keeps_bank_immutable(synthetic_motion):  # noqa: F811
-  trainer = runner(FULL_TASK, "mem-fifo", steps=29)
+def test_lazy_replay_matches_live_state_and_keeps_bank_immutable(
+  arm,
+  synthetic_motion,  # noqa: F811
+  monkeypatch,
+):
+  trainer = runner(FULL_TASK, arm, steps=29)
   alg = trainer.blind_algorithm
   device = trainer.env.device
   raw = torch.randn(29, 8, 93, device=device)
@@ -137,25 +143,83 @@ def test_lazy_replay_matches_live_state_and_keeps_bank_immutable(synthetic_motio
   core = alg.core
   state = core.initial(raw[0])
   state["slow_age"][:] = torch.arange(8, device=device)
+  if arm == "mem-odom":
+    for layer in core.memory.layers:
+      for projection in (layer.pose_keys, layer.pose_values):
+        assert isinstance(projection, nn.Linear)
+        nn.init.normal_(projection.weight, std=0.1)
+    state["bank_valid"][:] = True
+    state["bank_scores"][:, :20] = 10
   snapshot = {name: x.clone() for name, x in state.items()}
-  expected, decisions = [], []
+  expected, decisions, poses = [], [], []
   for t, frame in enumerate(raw):
     mean, _, _, state, slot = core.step(frame, state, frame[:, :0])
     expected.append(mean)
     decisions.append(slot)
+    if arm == "mem-odom":
+      poses.append(state["odom_pose"])
     state = core.reset_state(state, dones[t])
   obs = TensorDict({"actor": raw}, batch_size=[29, 8])
   replayed = []
   slots = torch.stack(decisions)
+  cached = torch.stack(poses) if arm == "mem-odom" else None
+  if cached is not None:
+    assert (slots != NO_EVICTION).any()
+    monkeypatch.setattr(
+      core.memory.odometer, "forward", Mock(side_effect=AssertionError("odom rerun"))
+    )
   for start in range(0, 8, 2):
     rows = slice(start, start + 2)
     initial = {key: value[rows] for key, value in snapshot.items()}
     mean, _ = alg.replay_block(
-      cast(TensorDict, obs[:, rows]), dones[:, rows], initial, slots[:, rows]
+      cast(TensorDict, obs[:, rows]),
+      dones[:, rows],
+      initial,
+      slots[:, rows],
+      odom_poses=None if cached is None else cached[:, rows],
     )
     replayed.append(mean)
   torch.testing.assert_close(
     torch.cat(replayed, 1), torch.stack(expected), atol=2e-6, rtol=1e-5
   )
-  assert torch.count_nonzero(snapshot["bank"]) == 0
+  if "bank" in snapshot:
+    assert torch.count_nonzero(snapshot["bank"]) == 0
   trainer.env.close()
+
+
+def test_batched_odometry_matches_sequential_poses_contacts_and_gradients():
+  torch.manual_seed(52)
+  odom = Odometer().double()
+  nn.init.normal_(odom.correction.weight, std=0.15)
+  x = torch.randn(193, 4, 93, dtype=torch.float64) * 0.35
+  x[..., 2] -= 1
+  dones = torch.zeros(192, 4, dtype=torch.bool)
+  dones[0, 1] = dones[22, 0] = dones[99, 2] = dones[-1, 3] = True
+  with torch.no_grad():
+    initial = odom.initial(x[0])
+    for sample in x[:3]:
+      _, initial = odom(sample, initial)
+    initial["odom_seen"][3] = False
+  state = initial
+  poses, logits = [], []
+  for i, frame in enumerate(x):
+    contact, state = odom(frame, state)
+    poses.append(state["odom_pose"])
+    logits.append(contact)
+    if i < dones.shape[0]:
+      state = {
+        name: value.masked_fill(dones[i].reshape((-1,) + (1,) * (value.ndim - 1)), 0)
+        for name, value in state.items()
+      }
+  expected_pose, expected_logits = torch.stack(poses), torch.stack(logits)
+  pose, contact = odom.training_sequence(x, initial, dones)
+  torch.testing.assert_close(pose, expected_pose, atol=1e-12, rtol=1e-11)
+  torch.testing.assert_close(contact, expected_logits, atol=1e-12, rtol=1e-11)
+  parameters = tuple(odom.parameters())
+  expected_grad = torch.autograd.grad(
+    expected_pose.square().mean() + expected_logits.square().mean(), parameters
+  )
+  actual_grad = torch.autograd.grad(
+    pose.square().mean() + contact.square().mean(), parameters
+  )
+  torch.testing.assert_close(actual_grad, expected_grad, atol=1e-12, rtol=1e-10)

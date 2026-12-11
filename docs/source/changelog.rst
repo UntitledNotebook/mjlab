@@ -27,6 +27,9 @@ Fixed
   training, environments with non-finite physics state now terminate and reset.
 - Reset recurrent viewer policies when their environments reset and bootstrap
   PPO returns only on timeouts without simultaneous termination.
+- Improved nine-clip tracking replay performance, made PPO ratio checks
+  tolerate isolated floating-point discrepancies, and added live rollout
+  metrics to TensorBoard and the run manifest.
 
 Version 1.6.0 (August 8, 2026)
 ------------------------------
