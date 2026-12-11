@@ -39,6 +39,14 @@ ARMS = (
 ORACLES = ("t0", "spec-t1", "known-clip", "moe-t1")
 DETACHED = ("detached", "t0-latent")
 HISTORY = ("t0", "spec-t1", "explicit", "hybrid", "moe-t1", "staged", *DETACHED)
+STAGED_STATE_KEYS = (
+  "belief",
+  "frame",
+  "calls",
+  "phase_candidate",
+  "phase_candidate_clip",
+  "phase_evidence",
+)
 
 
 class FrozenRolloutNormalizer(nn.Module):
@@ -144,9 +152,21 @@ class HierarchicalHead(nn.Module):
   ) -> torch.Tensor:
     return self.frames(h + self.clip_context(clip) + self.second_context(seconds))
 
+  def phase_mode(
+    self, h: torch.Tensor, clip: torch.Tensor
+  ) -> tuple[torch.Tensor, torch.Tensor]:
+    # Compare joint scores across plausible seconds. A marginal winner can
+    # spread its mass across frames while a neighboring second has one clear mode.
+    logits = self.second_logits(h, clip).log_softmax(-1)
+    second_score, seconds = logits.topk(min(4, self.seconds.out_features), dim=-1)
+    frames = self.frame_logits(h.unsqueeze(-2), clip.unsqueeze(-1), seconds)
+    frame_score, frame = frames.log_softmax(-1).max(-1)
+    score, mode = (second_score + frame_score).max(-1, keepdim=True)
+    absolute = (50 * seconds + frame).gather(-1, mode).squeeze(-1)
+    return absolute, score.squeeze(-1).exp()
+
   def decode(self, h: torch.Tensor, clip: torch.Tensor) -> torch.Tensor:
-    second = self.second_logits(h, clip).argmax(-1)
-    return second * 50 + self.frame_logits(h, clip, second).argmax(-1)
+    return self.phase_mode(h, clip)[0]
 
 
 class ClipExperts(nn.Module):
@@ -272,6 +292,9 @@ class PolicyCore(nn.Module):
         belief=x.new_zeros((b, 9)),
         frame=x.new_zeros((b,)),
         calls=x.new_zeros((b,), dtype=torch.long),
+        phase_candidate=x.new_zeros((b,)),
+        phase_candidate_clip=x.new_zeros((b,), dtype=torch.long),
+        phase_evidence=x.new_zeros((b,), dtype=torch.long),
       )
     if self.memory_mode is not None:
       state.update(self.memory.initial(x))
@@ -303,7 +326,8 @@ class PolicyCore(nn.Module):
     )
     belief = state["belief"] + 2 * self.belief_update(h).tanh()
     clip = belief.argmax(-1)
-    observed = self.hierarchy.decode(h, clip).to(h.dtype)
+    observed_frame, confidence = self.hierarchy.phase_mode(h, clip)
+    observed = observed_frame.to(h.dtype)
     predicted = state["frame"] + 1
     error = observed - predicted
     correction = (
@@ -311,6 +335,20 @@ class PolicyCore(nn.Module):
       * self.pace_gate(h).squeeze(-1).sigmoid()
       * error.clamp(-0.25, 0.25)
     )
+    consistent = (
+      ((observed - state["phase_candidate"] - 1).abs() <= 4)
+      & (clip == state["phase_candidate_clip"])
+      & (calls > 0)
+    )
+    evidence = torch.where(consistent, state["phase_evidence"] + 1, 1).clamp_max(5)
+    state["phase_candidate"] = observed
+    state["phase_candidate_clip"] = clip
+    state["phase_evidence"] = evidence
+    # Sustained evidence can repair an adjacent-second alias gradually.
+    recover = (
+      (evidence == 5) & (confidence >= 0.2) & (error.abs() > 8) & (error.abs() <= 65)
+    )
+    correction = torch.where(recover, 0.5 * error.clamp(-1, 1), correction)
     frame = torch.where(calls < 10, observed, predicted + correction)
     state["frame"] = frame.clamp(0, self.scope_frames - 1)
     state["calls"] = (calls + 1).clamp_max(10)

@@ -32,6 +32,8 @@ Fixed
   metrics to TensorBoard and the run manifest.
 - Added action-mean drift diagnostics so low-variance nine-clip policies can
   continue training through harmless replay rounding.
+- Matched staged recurrent replay to collection and allowed gradual phase
+  recovery after consistent evidence of an adjacent-second timing error.
 
 Version 1.6.0 (August 8, 2026)
 ------------------------------

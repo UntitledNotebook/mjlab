@@ -17,9 +17,14 @@ from torch.multiprocessing.spawn import spawn
 
 from mjlab.envs import ManagerBasedRlEnv
 from mjlab.rl.vecenv_wrapper import RslRlVecEnvWrapper
+from mjlab.tasks.blind_tracking import rl as blind_rl
 from mjlab.tasks.blind_tracking.env_cfg import EXCERPT_TASK, FULL_TASK, make_env_cfg
 from mjlab.tasks.blind_tracking.mdp import motion
-from mjlab.tasks.blind_tracking.policy import FrozenRolloutNormalizer
+from mjlab.tasks.blind_tracking.policy import (
+  FrozenRolloutNormalizer,
+  HierarchicalHead,
+  PolicyCore,
+)
 from mjlab.tasks.blind_tracking.rl import (
   BlindAuxPPO,
   BlindOptions,
@@ -227,6 +232,64 @@ def test_ratio_guard_tolerates_small_std_but_rejects_corruption():
   log_prob[0, 0] = torch.inf
   with pytest.raises(RuntimeError, match="max error inf"):
     BlindAuxPPO.check_ratio(alg)
+
+
+def test_hierarchical_decode_compares_joint_modes_across_seconds(monkeypatch):
+  head = HierarchicalHead(30)
+  seconds = torch.full((1, 30), -20.0)
+  seconds[0, :2] = torch.tensor([1.0, 0.9])
+
+  def frame_logits(hidden, clip, candidates):
+    frames = torch.arange(50)
+    early = 0.2 * (frames == 49)
+    later = 9.0 * (frames == 0)
+    return torch.where(candidates[..., None] == 1, later, early)
+
+  monkeypatch.setattr(head, "second_logits", Mock(return_value=seconds))
+  monkeypatch.setattr(head, "frame_logits", frame_logits)
+  assert head.decode(torch.zeros(1, 512), torch.zeros(1, dtype=torch.long)).item() == 50
+
+
+def test_staged_phase_recovers_only_after_consistent_confident_evidence(monkeypatch):
+  core = PolicyCore("staged", False)
+  hidden = torch.zeros(2, 512)
+  state = core.initial(torch.zeros(2, 93))
+  state["frame"].fill_(40)
+  state["calls"].fill_(10)
+  observations = [torch.full((2,), frame) for frame in range(91, 96)]
+  confidence = torch.tensor([0.5, 0.1])
+  monkeypatch.setattr(
+    core.hierarchy,
+    "phase_mode",
+    Mock(side_effect=[(x, confidence) for x in observations]),
+  )
+  for frame in range(41, 45):
+    _, predicted = core._staged_coordinates(hidden, state)
+    assert predicted.tolist() == [frame, frame]
+  _, predicted = core._staged_coordinates(hidden, state)
+  assert predicted.tolist() == [45.5, 45.0]
+  reset = core.reset_state(state, torch.tensor([True, False]))
+  assert reset["phase_evidence"].tolist() == [0, 5]
+
+
+def test_staged_replay_uses_matching_gru_steps_with_resets(
+  synthetic_motion,  # noqa: F811
+  monkeypatch,
+):
+  trainer = runner(EXCERPT_TASK, "staged", steps=24)
+  alg = trainer.blind_algorithm
+  cmd = motion(trainer.env.unwrapped)
+  cmd.forced_clips[:] = 4
+  cmd.forced_frames[::2] = 1495
+  trainer.env.reset()
+  collect(trainer)
+  assert alg.storage.dones.any() and not alg.storage.dones.all()
+  monkeypatch.setattr(
+    blind_rl, "padded_gru", Mock(side_effect=AssertionError("staged GRU was packed"))
+  )
+  stats = alg.check_ratio(max_tol=1e-5)
+  assert stats["preupdate_mean_action_drift"] < 1e-6
+  trainer.env.close()
 
 
 def test_staged_budget_keeps_teacher_out_of_on_policy_ppo():

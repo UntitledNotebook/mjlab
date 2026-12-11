@@ -27,7 +27,14 @@ from .bayes import BayesEmission
 from .mdp import motion
 from .memory import MemoryState
 from .odometry import odometry_loss
-from .policy import DETACHED, FrozenRolloutNormalizer, PolicyCore, export_actor, mlp
+from .policy import (
+  DETACHED,
+  STAGED_STATE_KEYS,
+  FrozenRolloutNormalizer,
+  PolicyCore,
+  export_actor,
+  mlp,
+)
 from .targets import FUTURE_ARMS, AuxiliaryHeads, ReferenceTargets
 
 
@@ -322,9 +329,27 @@ class BlindAuxPPO(PPO):
       self.rollout_state = {
         name: value.clone() for name, value in self.blind_actor.state.items()
       }
-    mean, _, _, self.blind_actor.state, slot = self.core.step(
-      x, self.blind_actor.state, self.blind_actor.reference(saved)
-    )
+    reference = self.blind_actor.reference(saved)
+    live_state = self.blind_actor.state
+    if self.core.arm == "staged":
+      # Use the replay minibatch width for the recurrent cell and hard decoder.
+      steps = [
+        self.core.step(
+          x[rows],
+          {name: value[rows] for name, value in live_state.items()},
+          reference[rows],
+        )
+        for rows in self.blocks()
+      ]
+      mean = torch.cat([step[0] for step in steps])
+      self.blind_actor.state = {
+        name: torch.cat([step[3][name] for step in steps]) for name in live_state
+      }
+      slot = torch.cat([step[4] for step in steps])
+    else:
+      mean, _, _, self.blind_actor.state, slot = self.core.step(
+        x, live_state, reference
+      )
     self.evictions[self.storage.step].copy_(slot)
     if self.odom_poses is not None:
       self.odom_poses[self.storage.step].copy_(self.blind_actor.state["odom_pose"])
@@ -433,7 +458,18 @@ class BlindAuxPPO(PPO):
     h = raw[..., :0]
     if core.recurrent:
       gru_input = core.estimator_normalizer(raw) if core.arm in DETACHED else normalized
-      h = padded_gru(core.gru, gru_input, dones, state["h"])
+      if core.arm == "staged":
+        # Packed cuDNN recurrent math differs from the single-step kernel.
+        # The staged hard decoder can amplify even small hidden-state drift.
+        hidden = state["h"].unsqueeze(0)
+        outputs = []
+        for step, sensor in enumerate(gru_input):
+          output, hidden = core.gru(sensor.unsqueeze(0), hidden)
+          outputs.append(output.squeeze(0))
+          hidden = torch.where(dones[step].bool().unsqueeze(0), 0.0, hidden)
+        h = torch.stack(outputs)
+      else:
+        h = padded_gru(core.gru, gru_input, dones, state["h"])
     slow = None
     if core.memory_mode is not None:
       if core.graft is None:
@@ -446,7 +482,7 @@ class BlindAuxPPO(PPO):
     staged = None
     beliefs, pace = [], []
     if core.arm == "staged":
-      state = {key: state[key] for key in ("belief", "frame", "calls")}
+      state = {key: state[key] for key in STAGED_STATE_KEYS}
       clips, frames = [], []
       for step, hidden in enumerate(h):
         clip, frame = core._staged_coordinates(hidden, state)
