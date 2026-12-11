@@ -12,8 +12,65 @@ from mjlab.tasks.blind_tracking.evaluation import (
   isolated_export_check,
   make_draws,
 )
-from mjlab.tasks.blind_tracking.policy import PolicyCore, export_actor
+from mjlab.tasks.blind_tracking.policy import ARMS, ORACLES, PolicyCore, export_actor
 from mjlab.tasks.blind_tracking.rl import BlindActor, BlindOptions, observation
+
+
+@pytest.mark.parametrize(
+  ("arm", "graft"),
+  [(arm, None) for arm in ARMS if arm not in ORACLES]
+  + [("staged", graft) for graft in ("dual", "fifo", "selective", "odom")],
+)
+@torch.no_grad()
+def test_cpu_export_matches_eager_on_cpu_and_cuda(arm, graft, tmp_path):
+  torch.manual_seed(68)
+  core = PolicyCore(arm, True, graft=graft).eval()
+  if graft is not None:
+    # Exercise the graft's readout in the action path.
+    core.graft_projection.weight.normal_(std=0.01)
+  path = tmp_path / "actor.pt"
+  export_actor(core, path)
+  with zipfile.ZipFile(path) as archive:
+    for entry in archive.namelist():
+      if entry.endswith(".py"):
+        code = archive.read(entry)
+        assert b'"cpu"' not in code and b"'cpu'" not in code, entry
+
+  history = torch.randn(12, 4, 93) * 0.08
+  history[..., 2] -= 1
+  devices = ("cpu", "cuda") if torch.cuda.is_available() else ("cpu",)
+  cpu_actions = []
+  for device_name in devices:
+    device = torch.device(device_name)
+    actor = torch.jit.load(str(path), map_location=device).eval()
+    core.to(device)
+    state = actor.init_state(4, device)
+    eager_state = core.initial(history[0].to(device))
+    for step, sensors in enumerate(history.to(device)):
+      actual, state = actor.step(sensors, state)
+      expected, _, _, eager_state, _ = core.step(sensors, eager_state, sensors[:, :0])
+      torch.testing.assert_close(actual, expected, rtol=0, atol=1e-4)
+      torch.testing.assert_close(state, eager_state, rtol=0, atol=1e-4)
+      if device_name == "cpu":
+        cpu_actions.append(actual)
+      else:
+        torch.testing.assert_close(actual.cpu(), cpu_actions[step], rtol=0, atol=1e-4)
+
+
+@pytest.mark.parametrize("mode", ("dual", "fifo", "selective", "odom"))
+def test_memory_export_buffers_do_not_add_checkpoint_keys(mode):
+  core = PolicyCore(f"mem-{mode}", True)
+  new_constants = {"chunk_min_ages", "bank_indices", "recent_slots"}
+  buffer_names = {name.rsplit(".", 1)[-1] for name, _ in core.named_buffers()}
+  expected = {"chunk_min_ages"}
+  if mode != "dual":
+    expected.add("bank_indices")
+  if mode in ("selective", "odom"):
+    expected.add("recent_slots")
+  assert buffer_names & new_constants == expected
+  checkpoint = core.state_dict()
+  assert not new_constants.intersection(name.rsplit(".", 1)[-1] for name in checkpoint)
+  PolicyCore(f"mem-{mode}", True).load_state_dict(checkpoint, strict=True)
 
 
 @pytest.mark.parametrize("arm", ("blind", "hybrid", "detached", "staged", "mem-odom"))

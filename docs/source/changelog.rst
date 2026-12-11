@@ -40,6 +40,8 @@ Fixed
 - Added nonlinear clip and second conditioning to the hierarchical timing head.
   Staged calibration now trains only the localizer on the source MoE-T1's
   rollouts, and DAgger uses that frozen controller's actions as residual labels.
+- Fixed CUDA inference for CPU-exported blind tracking memory actors.
+  Evaluation can regenerate stale actor exports with ``--reexport-actor``.
 
 Version 1.6.0 (August 8, 2026)
 ------------------------------

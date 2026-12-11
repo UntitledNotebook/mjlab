@@ -4,6 +4,7 @@ import argparse
 import csv
 import hashlib
 import json
+import tempfile
 from collections import defaultdict
 from itertools import groupby
 from pathlib import Path
@@ -30,7 +31,7 @@ from mjlab.tasks.blind_tracking.evaluation import (
 )
 from mjlab.tasks.blind_tracking.motion import motion_digests
 from mjlab.tasks.blind_tracking.odometry import relative_pose, wrap
-from mjlab.tasks.blind_tracking.policy import ORACLES
+from mjlab.tasks.blind_tracking.policy import ORACLES, export_actor
 from mjlab.tasks.blind_tracking.rl import BlindActor, BlindOptions
 from mjlab.tasks.blind_tracking.targets import AuxiliaryHeads
 from mjlab.utils.torch import configure_torch_backends
@@ -63,6 +64,11 @@ def parse_args():
   parser.add_argument("--quick", action="store_true")
   parser.add_argument("--motion-file")
   parser.add_argument("--compare-run", type=Path)
+  parser.add_argument(
+    "--reexport-actor",
+    action="store_true",
+    help="Rebuild the run's blind actor.pt from final.pt before evaluation.",
+  )
   return parser.parse_args()
 
 
@@ -468,9 +474,17 @@ def main() -> None:
   out.mkdir(parents=True, exist_ok=True)
   export = None
   if core.arm not in ORACLES:
-    isolated_export_check(args.run / "actor.pt")
+    actor_path = args.run / "actor.pt"
+    if args.reexport_actor:
+      with tempfile.TemporaryDirectory(dir=args.run) as folder:
+        rebuilt = Path(folder) / actor_path.name
+        export_actor(core, rebuilt)
+        isolated_export_check(rebuilt)
+        rebuilt.replace(actor_path)
+    else:
+      isolated_export_check(actor_path)
     if args.intervention == "none":
-      export = torch.jit.load(str(args.run / "actor.pt"), map_location="cuda:0").eval()
+      export = torch.jit.load(str(actor_path), map_location="cuda:0").eval()
       # The evaluator adapter supplies only the whitelist tensor.
       probe = torch.zeros(2, 93, device="cuda:0")
       state = export.init_state(2, probe.device)

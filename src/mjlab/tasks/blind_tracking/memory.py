@@ -21,6 +21,7 @@ def select_rows(mask: torch.Tensor, new: torch.Tensor, old: torch.Tensor):
 
 class MemoryLayer(nn.Module):
   relative_freq: torch.Tensor
+  recent_slots: torch.Tensor
 
   def __init__(self, selective: bool, odometry: bool):
     super().__init__()
@@ -35,6 +36,7 @@ class MemoryLayer(nn.Module):
     if selective:
       self.novelty = nn.Linear(128, 1)
       self.age_weight = nn.Parameter(torch.zeros(4))
+      self.register_buffer("recent_slots", torch.arange(64) < 20, persistent=False)
     if odometry:
       self.pose_keys = nn.Linear(4, 128, bias=False)
       self.pose_values = nn.Linear(4, 128, bias=False)
@@ -56,10 +58,9 @@ class MemoryLayer(nn.Module):
     angle = age[..., None] * self.relative_freq
     relative = torch.cat((angle.sin(), angle.cos()), -1)
     if self.selective:
-      recent = torch.arange(64, device=x.device) < 20
-      relative = relative * recent[None, :, None]
+      relative = relative * self.recent_slots[None, :, None]
       if intervention == "recent-only":
-        valid = valid & recent
+        valid = valid & self.recent_slots
     k = torch.cat((k[:, :1], k[:, 1:] + relative.reshape(-1, 64, 4, 32)), 1)
     if self.odometry and intervention != "zero-odom":
       k = torch.cat(
@@ -71,7 +72,7 @@ class MemoryLayer(nn.Module):
     logits = (q[:, :1] * k).sum(-1) / math.sqrt(32)
     if self.selective and intervention != "zero-age":
       log_age = age.clamp_min(1).log() - self.novelty(bank.detach()).squeeze(-1)
-      older = torch.arange(64, device=x.device) >= 20
+      older = ~self.recent_slots
       logits = torch.cat(
         (
           logits[:, :1],
@@ -88,16 +89,22 @@ class MemoryLayer(nn.Module):
 
 
 class SlowMemory(nn.Module):
+  chunk_min_ages: torch.Tensor
+  bank_indices: torch.Tensor
+
   def __init__(self, mode: str):
     super().__init__()
     self.mode = mode
     self.selective = mode in ("selective", "odom")
     self.chunk_encoder = nn.Sequential(nn.Linear(470, 128), nn.ELU())
     self.fast = nn.Sequential(nn.Linear(93, 128), nn.ELU())
+    # Runtime constants follow the module device without adding checkpoint keys.
+    self.register_buffer("chunk_min_ages", torch.arange(4, -1, -1), persistent=False)
     if mode == "dual":
       self.gru = nn.GRUCell(128, 287)
       self.readout = nn.Linear(287, 128)
     else:
+      self.register_buffer("bank_indices", torch.arange(64), persistent=False)
       self.layers = nn.ModuleList(
         [MemoryLayer(self.selective, mode == "odom") for _ in range(2)]
       )
@@ -133,7 +140,7 @@ class SlowMemory(nn.Module):
   ) -> tuple[MemoryState, torch.Tensor]:
     age = state["slow_age"]
     chunk = state["slow_chunk"]
-    available = age[:, None] >= torch.arange(4, -1, -1, device=age.device)
+    available = age[:, None] >= self.chunk_min_ages
     x = self.chunk_encoder(torch.cat((chunk.flatten(1), available.float()), -1))
     no_eviction = torch.full_like(age, NO_EVICTION, dtype=torch.uint8)
     if self.mode == "dual":
@@ -169,7 +176,7 @@ class SlowMemory(nn.Module):
         slot = torch.where(take, (weakest + recent).to(torch.uint8), no_eviction)
       else:
         slot = replay
-    replace = slot.long()[:, None] == torch.arange(64, device=age.device)
+    replace = slot.long()[:, None] == self.bank_indices
     new = {"slow_readout": x}
     entries = {
       "bank": (bank, torch.stack(token, dim=1).detach()),
@@ -262,7 +269,7 @@ class SlowMemory(nn.Module):
           previous.masked_fill_(reset_rows.reshape(reset_shape), 0)
         tick_input[name] = previous
       tick_age = age[times, rows]
-      valid = tick_age[:, None] >= torch.arange(4, -1, -1, device=x.device)
+      valid = tick_age[:, None] >= self.chunk_min_ages
       tick_input["slow_age"] = tick_age
       tick_input["slow_chunk"] = torch.where(valid[..., None], chunks[times, rows], 0.0)
       if self.mode == "odom":
