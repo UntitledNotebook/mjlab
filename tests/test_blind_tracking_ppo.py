@@ -1,0 +1,178 @@
+"""Pre-step capture, recurrent ordering, distributed moments, and resume."""
+
+from dataclasses import asdict
+from datetime import timedelta
+from unittest.mock import Mock
+
+import pytest
+import torch
+from conftest import get_test_device
+from tensordict import TensorDict
+from test_blind_tracking_env import synthetic_motion  # noqa: F401
+from torch import nn
+from torch.distributed import distributed_c10d as dist
+from torch.multiprocessing.spawn import spawn
+
+from mjlab.envs import ManagerBasedRlEnv
+from mjlab.rl.vecenv_wrapper import RslRlVecEnvWrapper
+from mjlab.tasks.blind_tracking.env_cfg import EXCERPT_TASK, FULL_TASK, make_env_cfg
+from mjlab.tasks.blind_tracking.mdp import motion
+from mjlab.tasks.blind_tracking.policy import FrozenRolloutNormalizer
+from mjlab.tasks.blind_tracking.rl import (
+  BlindOptions,
+  BlindTrackingRunner,
+  make_runner_cfg,
+  observation,
+  padded_gru,
+  rank_mean,
+  zero_participation,
+)
+from mjlab.tasks.blind_tracking.staged import (
+  TrainingPhase,
+  oracle_probability,
+  rollout_action,
+  training_phase,
+)
+
+
+def runner(task, arm="hybrid", steps=4):
+  cfg = make_env_cfg(task, arm, dr=False, noise=False, jitter=False)
+  cfg.scene.num_envs = 8
+  device = get_test_device()
+  wrapper = RslRlVecEnvWrapper(ManagerBasedRlEnv(cfg, device=device))
+  rl_cfg = make_runner_cfg(BlindOptions(arm, task == FULL_TASK))
+  rl_cfg.num_steps_per_env = steps
+  rl_cfg.algorithm.num_learning_epochs = 1
+  return BlindTrackingRunner(wrapper, asdict(rl_cfg), device=device)
+
+
+def collect(trainer):
+  alg, env = trainer.blind_algorithm, trainer.env
+  obs = env.get_observations()
+  with torch.no_grad():
+    for _ in range(alg.storage.num_transitions_per_env):
+      action = alg.act(obs)
+      obs, reward, dones, extras = env.step(action)
+      alg.process_env_step(obs, reward, dones, extras)
+    alg.compute_returns(obs)
+
+
+def test_pre_step_clone_survives_terminal_auto_reset(synthetic_motion):  # noqa: F811
+  trainer = runner(EXCERPT_TASK, steps=1)
+  alg, env = trainer.blind_algorithm, trainer.env
+  cmd = motion(env.unwrapped)
+  cmd.forced_clips[:] = 5
+  cmd.forced_frames[:] = 1498
+  obs, _ = env.reset()
+  expected = observation(obs, ("aux_targets", "indices")).clone()
+  cmd.forced_clips[:] = 2
+  cmd.forced_frames[:] = 0
+  with torch.no_grad():
+    actions = alg.act(obs)
+    observation(obs, ("aux_targets", "indices")).fill_(-99)
+    obs_next, rewards, done, extras = env.step(actions)
+    alg.process_env_step(obs_next, rewards, done, extras)
+  assert done.bool().all()
+  assert (observation(obs_next, ("aux_targets", "indices"))[:, 0] == 2).all()
+  torch.testing.assert_close(
+    observation(alg.data, ("aux_targets", "indices"))[0], expected
+  )
+  env.close()
+
+
+def test_unpadded_recurrent_outputs_match_rectangular_order():
+  torch.manual_seed(14)
+  gru = nn.GRU(5, 9)
+  x = torch.randn(7, 4, 5)
+  initial = torch.randn(4, 9)
+  dones = torch.zeros(7, 4, 1, dtype=torch.uint8)
+  dones[0, 2] = dones[1, 0] = dones[4, 1] = 1
+  expected = []
+  hidden = initial[None]
+  for index in range(x.shape[0]):
+    out, hidden = gru(x[index : index + 1], hidden)
+    expected.append(out)
+    hidden = hidden.masked_fill(dones[index].bool()[None], 0)
+  actual = padded_gru(gru, x, dones, initial)
+  torch.testing.assert_close(actual, torch.cat(expected), atol=2e-7, rtol=2e-6)
+
+
+def distributed_worker(rank: int, url: str):
+  torch.set_num_threads(1)
+  dist.init_process_group(
+    "gloo", rank=rank, world_size=2, init_method=url, timeout=timedelta(seconds=20)
+  )
+  normalizer = FrozenRolloutNormalizer(2)
+  data = torch.arange(12, dtype=torch.float64).reshape(6, 2) + 1e5
+  normalizer.accumulate(data[:1] if rank == 0 else data[1:])
+  before = normalizer(data)
+  assert torch.equal(before, normalizer(data))
+  normalizer.commit()
+  normalizer.accumulate(data[1:] if rank == 0 else data[:1])
+  normalizer.commit()
+  torch.testing.assert_close(normalizer.mean, data.mean(0).float())
+  torch.testing.assert_close(normalizer.std, data.std(0, unbiased=False).float())
+  a = nn.Parameter(torch.ones(3))
+  b = nn.Parameter(torch.zeros(2))
+  loss = zero_participation([a, b])
+  if rank == 1:
+    loss = loss + (3 * b).sum()
+  loss.backward()
+  assert a.grad is not None and b.grad is not None
+  actual = rank_mean(torch.cat((a.grad, b.grad)))
+  torch.testing.assert_close(actual, torch.tensor([0.0, 0.0, 0.0, 1.5, 1.5]))
+  dist.destroy_process_group()
+
+
+def test_distributed_welford_and_zero_count_participation(tmp_path):
+  spawn(distributed_worker, args=((tmp_path / "gloo").as_uri(),), nprocs=2, join=True)
+
+
+@pytest.mark.parametrize("task", (EXCERPT_TASK, FULL_TASK))
+def test_train_resume_and_frozen_rollout_ratio(task, synthetic_motion, tmp_path):  # noqa: F811
+  first = runner(task)
+  alg = first.blind_algorithm
+  collect(first)
+  assert alg.core.normalizer.count.item() == 0
+  assert alg.update()["preupdate_ratio_error"] < 1e-5
+  before = alg.core.normalizer.count.item()
+  assert before == 8 * 4
+  path = tmp_path / "resume.pt"
+  first.save(str(path))
+  first.env.close()
+  second = runner(task)
+  second.load(str(path), map_location=second.device)
+  restored = second.blind_algorithm
+  assert restored.completed_updates == 1
+  collect(second)
+  assert restored.core.normalizer.count.item() == before
+  assert restored.update()["preupdate_ratio_error"] < 1e-5
+  assert restored.completed_updates == 2
+  assert restored.core.normalizer.count.item() == 2 * before
+  second.env.close()
+
+
+def test_staged_budget_keeps_teacher_out_of_on_policy_ppo():
+  phases = [training_phase(i, 625) for i in range(625)]
+  assert [phases.count(phase) for phase in TrainingPhase] == [125, 125, 125, 250]
+  assert oracle_probability(phases[125], 125, 625) == 0.5
+  assert oracle_probability(phases[249], 249, 625) == 0.0
+  assert all(
+    oracle_probability(phase, i, 625) == 0.0
+    for i, phase in enumerate(phases)
+    if phase == TrainingPhase.PPO
+  )
+  alg, supervisor = Mock(), Mock()
+  obs = TensorDict({"actor": torch.zeros(2, 93)}, [2])
+  assert rollout_action(alg, supervisor, TrainingPhase.PPO, obs, 0.0) is (
+    alg.act.return_value
+  )
+  alg.act.assert_called_once_with(obs)
+  supervisor.collect_action.assert_not_called()
+
+
+def test_auxiliary_data_is_not_in_model_observation_groups():
+  cfg = make_runner_cfg(BlindOptions())
+  sample = TensorDict({"actor": torch.zeros(2, 93)}, batch_size=[2])
+  assert sample["actor"].shape[-1] == 93
+  assert cfg.obs_groups == {"actor": ("actor",), "critic": ("critic",)}

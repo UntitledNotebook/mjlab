@@ -17,12 +17,16 @@ Added
   support for PULSE training.
 - Added TensorBoard logging of mean episode length and ScaleTrack tracking
   errors during PULSE training.
+- Added nine-clip excerpt and full-recording G1 tracking tasks, with
+  proprioception-only policy export and paired evaluation.
 
 Fixed
 ^^^^^
 
 - Raised ScaleTrack's per-environment constraint limit from 250 to 512. During
   training, environments with non-finite physics state now terminate and reset.
+- Reset recurrent viewer policies when their environments reset and bootstrap
+  PPO returns only on timeouts without simultaneous termination.
 
 Version 1.6.0 (August 8, 2026)
 ------------------------------

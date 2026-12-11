@@ -4,6 +4,7 @@ import pytest
 
 from mjlab.envs import ManagerBasedRlEnvCfg
 from mjlab.managers.observation_manager import ObservationGroupCfg
+from mjlab.tasks.blind_tracking.env_cfg import TASKS as BLIND_TRACKING_TASKS
 from mjlab.tasks.registry import list_tasks, load_env_cfg
 
 
@@ -107,6 +108,11 @@ def test_play_training_observation_structure_match(all_task_ids: list[str]) -> N
   for task_id in all_task_ids:
     training_cfg = load_env_cfg(task_id)
     play_cfg = load_env_cfg(task_id, play=True)
+
+    if task_id in BLIND_TRACKING_TASKS:
+      assert "aux_targets" in training_cfg.observations
+      assert "aux_targets" not in play_cfg.observations
+      training_cfg.observations.pop("aux_targets")
 
     # Same observation groups.
     assert set(training_cfg.observations.keys()) == set(play_cfg.observations.keys()), (

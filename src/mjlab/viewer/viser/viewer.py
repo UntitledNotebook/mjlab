@@ -337,6 +337,11 @@ class ViserPlayViewer(BaseViewer):
         env.scene.write_data_to_sim()
         env.sim.forward()
         env.sim.sense()
+      reset_fn = getattr(self.policy, "reset", None)
+      if reset_fn is not None:
+        mask = torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
+        mask[env_ids] = True
+        reset_fn(mask)
 
     self._pending_update_reasons.add(UpdateReason.ACTION)
     self._sync_ui_state()

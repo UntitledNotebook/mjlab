@@ -1,0 +1,512 @@
+"""Nine-clip controllers and the proprioception-only deployment interface."""
+
+from copy import deepcopy
+from pathlib import Path
+
+import torch
+from torch import nn
+from torch.distributed import distributed_c10d as dist
+from torch.nn import functional as F
+
+from .mdp import fourier
+from .memory import NO_EVICTION, MemoryState, SlowMemory, select_rows
+
+ARMS = (
+  "t0",
+  "spec-t1",
+  "known-clip",
+  "blind",
+  "clip-head",
+  "phase-head",
+  "clip-phase",
+  "future-pose",
+  "explicit",
+  "hybrid",
+  "physical",
+  "future",
+  "phys-future",
+  "detached",
+  "t0-latent",
+  "hier-time",
+  "dynamics",
+  "moe-t1",
+  "staged",
+  "mem-dual",
+  "mem-fifo",
+  "mem-selective",
+  "mem-odom",
+)
+ORACLES = ("t0", "spec-t1", "known-clip", "moe-t1")
+DETACHED = ("detached", "t0-latent")
+HISTORY = ("t0", "spec-t1", "explicit", "hybrid", "moe-t1", "staged", *DETACHED)
+
+
+class FrozenRolloutNormalizer(nn.Module):
+  """Accumulate raw moments separately from the statistics used by the policy."""
+
+  mean: torch.Tensor
+  std: torch.Tensor
+  moments: torch.Tensor
+  count: torch.Tensor
+  pending: torch.Tensor
+
+  def __init__(self, width: int, epsilon: float = 0.01):
+    super().__init__()
+    self.epsilon = epsilon
+    self.register_buffer("mean", torch.zeros(width))
+    self.register_buffer("std", torch.ones(width))
+    self.register_buffer("moments", torch.zeros(2, width, dtype=torch.float64))
+    self.register_buffer("count", torch.zeros((), dtype=torch.float64))
+    self.register_buffer(
+      "pending", torch.zeros(2 * width + 1, dtype=torch.float64), persistent=False
+    )
+
+  def forward(self, x: torch.Tensor) -> torch.Tensor:
+    return (x - self.mean) / (self.std + self.epsilon)
+
+  @torch.no_grad()
+  def accumulate(self, x: torch.Tensor) -> None:
+    data = x.reshape(-1, self.mean.numel()).double()
+    self.pending[:-1].view_as(self.moments).add_(
+      torch.stack((data.sum(0), data.square().sum(0)))
+    )
+    self.pending[-1] += data.shape[0]
+
+  @torch.no_grad()
+  def commit(self) -> None:
+    if dist.is_initialized():
+      dist.all_reduce(self.pending)
+    count = self.pending[-1]
+    sums, squares = self.pending[:-1].view_as(self.moments)
+    n = self.count + count
+    batch_mean = sums / count.clamp_min(1)
+    batch_m2 = (squares - sums * batch_mean).clamp_min(0)
+    mean, m2 = self.moments.unbind(0)
+    delta = batch_mean - mean
+    updated_mean = mean + delta * count / n.clamp_min(1)
+    updated_m2 = m2 + batch_m2 + delta.square() * self.count * count / n.clamp_min(1)
+    self.moments.copy_(torch.stack((updated_mean, updated_m2)))
+    self.count.copy_(n)
+    self.mean.copy_(updated_mean)
+    std = (updated_m2 / n.clamp_min(1)).sqrt()
+    self.std.copy_(torch.where(n > 0, std, self.std))
+    self.pending.zero_()
+
+
+def mlp(input_dim: int, output_dim: int) -> nn.Sequential:
+  return nn.Sequential(
+    nn.Linear(input_dim, 512),
+    nn.ELU(),
+    nn.Linear(512, 512),
+    nn.ELU(),
+    nn.Linear(512, 256),
+    nn.ELU(),
+    nn.Linear(256, output_dim),
+  )
+
+
+def hard_mode(logits: torch.Tensor) -> torch.Tensor:
+  p = logits.softmax(-1)
+  hard = F.one_hot(logits.argmax(-1), logits.shape[-1]).to(p.dtype)
+  return hard + (p - p.detach())
+
+
+class CoordinateHead(nn.Module):
+  bins: torch.Tensor
+
+  def __init__(self):
+    super().__init__()
+    self.clip = nn.Linear(512, 9)
+    self.phase = nn.Linear(512, 512)
+    self.register_buffer("bins", torch.arange(256))
+
+  def forward(self, h: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    clip = hard_mode(self.clip(h))
+    logit, offsets = self.phase(h).chunk(2, dim=-1)
+    phase = (hard_mode(logit) * (self.bins + offsets.sigmoid())).sum(-1, keepdim=True)
+    return clip, phase / 256
+
+
+class HierarchicalHead(nn.Module):
+  def __init__(self, seconds: int):
+    super().__init__()
+    self.clip = nn.Linear(512, 9)
+    self.seconds = nn.Linear(512, seconds)
+    self.frames = nn.Linear(512, 50)
+    self.clip_context = nn.Embedding(9, 512)
+    self.second_context = nn.Embedding(seconds, 512)
+
+  def second_logits(self, h: torch.Tensor, clip: torch.Tensor) -> torch.Tensor:
+    return self.seconds(h + self.clip_context(clip))
+
+  def frame_logits(
+    self, h: torch.Tensor, clip: torch.Tensor, seconds: torch.Tensor
+  ) -> torch.Tensor:
+    return self.frames(h + self.clip_context(clip) + self.second_context(seconds))
+
+  def decode(self, h: torch.Tensor, clip: torch.Tensor) -> torch.Tensor:
+    second = self.second_logits(h, clip).argmax(-1)
+    return second * 50 + self.frame_logits(h, clip, second).argmax(-1)
+
+
+class ClipExperts(nn.Module):
+  """One stacked parameter per layer, with fixed top-1 routing."""
+
+  frequencies: torch.Tensor
+
+  def __init__(self, full: bool):
+    super().__init__()
+    count, exponent = (128, 12) if full else (32, 8)
+    self.register_buffer("frequencies", 2.0 ** torch.linspace(0, exponent, count))
+    self.weights = nn.ParameterList()
+    self.biases = nn.ParameterList()
+    for width, out in ((2 * count + 1, 512), (512, 512), (512, 256)):
+      bound = width**-0.5
+      self.weights.append(
+        nn.Parameter(torch.empty(9, out, width).uniform_(-bound, bound))
+      )
+      self.biases.append(nn.Parameter(torch.empty(9, out).uniform_(-bound, bound)))
+
+  def forward(self, clips: torch.Tensor, phase: torch.Tensor) -> torch.Tensor:
+    x = fourier(phase, self.frequencies).flatten(0, -2)
+    flat = clips.flatten()
+    output = x.new_zeros((flat.numel(), 256))
+    for clip in range(9):
+      rows = (flat == clip).nonzero().flatten()
+      embedding = x.index_select(0, rows)
+      for layer, (weight, bias) in enumerate(
+        zip(self.weights, self.biases, strict=True)
+      ):
+        embedding = F.linear(embedding, weight[clip], bias[clip])
+        if layer < 2:
+          embedding = F.elu(embedding)
+      output = output.index_copy(0, rows, embedding)
+    return output.reshape(phase.shape[:-1] + (256,))
+
+
+class PolicyCore(nn.Module):
+  frequencies: torch.Tensor
+  projection: torch.Tensor
+
+  def __init__(
+    self,
+    arm: str,
+    full: bool,
+    *,
+    include_nav: bool = False,
+    detach_explicit: bool = False,
+    graft: str | None = None,
+  ):
+    super().__init__()
+    self.arm = arm
+    self.full = full
+    self.graft = graft
+    self.include_nav = include_nav
+    self.detach_explicit = detach_explicit
+    self.scope_frames = 25000 if full else 1500
+    self.seconds = self.scope_frames // 50
+    self.has_history = arm in HISTORY
+    self.recurrent = arm not in ("t0", "spec-t1", "moe-t1") and not arm.startswith(
+      "mem-"
+    )
+    self.memory_mode = arm.removeprefix("mem-") if arm.startswith("mem-") else graft
+    self.normalizer = FrozenRolloutNormalizer(93)
+    self.register_buffer("frequencies", 2.0 ** torch.arange(11 if full else 8))
+    if self.recurrent:
+      self.gru = nn.GRU(93, 512)
+    if self.memory_mode is not None:
+      self.memory = SlowMemory(self.memory_mode)
+    width = 279 if self.has_history else 93
+    if arm == "t0":
+      self.geometry_normalizer = FrozenRolloutNormalizer(1260)
+      width += 1260
+    elif arm in ("spec-t1", "explicit", "hybrid"):
+      width += 10 + 2 * self.frequencies.numel()
+    elif arm == "known-clip":
+      width += 512 + 9
+    elif arm in DETACHED:
+      self.estimator_normalizer = FrozenRolloutNormalizer(93)
+      self.estimate_physical = nn.Linear(512, 45)
+      prediction_width = 256 if arm == "t0-latent" else 5 * (40 if include_nav else 36)
+      self.estimate_future = nn.Linear(512, prediction_width)
+      projection = torch.empty(128, 45 + prediction_width)
+      nn.init.orthogonal_(projection)
+      self.register_buffer("projection", projection)
+      width += 128
+    elif arm.startswith("mem-"):
+      width = 256
+    elif arm in ("moe-t1", "staged"):
+      self.experts = ClipExperts(full)
+    else:
+      width += 512
+    self.trunk = mlp(width, 29)
+    if arm in ("moe-t1", "staged"):
+      self.expert_projection = nn.Linear(256, 512, bias=False)
+    if arm in ("explicit", "hybrid"):
+      self.coordinates = CoordinateHead()
+    if arm in ("hybrid", "staged"):
+      self.residual = nn.Linear(512, 512, bias=False)
+      nn.init.zeros_(self.residual.weight)
+    if arm == "staged":
+      self.hierarchy = HierarchicalHead(self.seconds)
+      self.belief_update = nn.Linear(512, 9, bias=False)
+      self.pace_gate = nn.Linear(512, 1)
+      nn.init.zeros_(self.belief_update.weight)
+      nn.init.zeros_(self.pace_gate.weight)
+      nn.init.constant_(self.pace_gate.bias, -4)
+    if graft is not None:
+      self.graft_projection = nn.Linear(128, 512, bias=False)
+      nn.init.zeros_(self.graft_projection.weight)
+
+  def initial(self, x: torch.Tensor) -> MemoryState:
+    b = x.shape[0]
+    state = {}
+    if self.has_history:
+      state.update(
+        history=x.new_zeros((b, 2, 93)), seen=x.new_zeros((b,), dtype=torch.bool)
+      )
+    if self.recurrent:
+      state["h"] = x.new_zeros((b, 512))
+    if self.arm == "staged":
+      state.update(
+        belief=x.new_zeros((b, 9)),
+        frame=x.new_zeros((b,)),
+        calls=x.new_zeros((b,), dtype=torch.long),
+      )
+    if self.memory_mode is not None:
+      state.update(self.memory.initial(x))
+    if not state:
+      state["empty"] = x.new_zeros((b, 0))
+    return state
+
+  def reset_state(self, state: MemoryState, dones: torch.Tensor) -> MemoryState:
+    return {
+      key: select_rows(dones.reshape(-1).bool(), torch.zeros_like(value), value)
+      for key, value in state.items()
+    }
+
+  def estimator_outputs(self, h: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    return self.estimate_physical(h), self.estimate_future(h)
+
+  def _staged_coordinates(
+    self,
+    h: torch.Tensor,
+    state: MemoryState,
+  ) -> tuple[torch.Tensor, torch.Tensor]:
+    calls = state["calls"]
+    logits = self.hierarchy.clip(h)
+    count = (calls + 1).clamp(max=10).unsqueeze(-1)
+    state["belief"] = torch.where(
+      (calls < 10)[:, None],
+      state["belief"] + (logits - state["belief"]) / count,
+      state["belief"],
+    )
+    belief = state["belief"] + 2 * self.belief_update(h).tanh()
+    clip = belief.argmax(-1)
+    observed = self.hierarchy.decode(h, clip).to(h.dtype)
+    predicted = state["frame"] + 1
+    error = observed - predicted
+    correction = (
+      (error.abs() <= 8)
+      * self.pace_gate(h).squeeze(-1).sigmoid()
+      * error.clamp(-0.25, 0.25)
+    )
+    frame = torch.where(calls < 10, observed, predicted + correction)
+    state["frame"] = frame.clamp(0, self.scope_frames - 1)
+    state["calls"] = (calls + 1).clamp_max(10)
+    return clip.detach(), state["frame"].detach()
+
+  def action_features(
+    self,
+    x: torch.Tensor,
+    h: torch.Tensor,
+    reference: torch.Tensor,
+    staged: tuple[torch.Tensor, torch.Tensor] | None = None,
+    *,
+    intervention: str = "none",
+    offset: int = 0,
+    calibration: bool = False,
+  ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    arm = self.arm
+    extra = None
+    if arm == "t0":
+      x = torch.cat((x, self.geometry_normalizer(reference)), -1)
+    elif arm in ("moe-t1", "staged"):
+      if arm == "staged" and not calibration:
+        assert staged is not None
+        clip, frame = staged
+      else:
+        clip, frame = reference[..., 0].long(), reference[..., 1]
+      clip, frame = self._intervene(clip, frame, reference, intervention, offset)
+      extra = self.expert_projection(
+        self.experts(clip, frame.unsqueeze(-1) / self.scope_frames)
+      )
+      if arm == "staged" and not calibration and intervention != "zero-residual":
+        extra = extra + self.residual(h)
+    elif arm in ("spec-t1", "explicit", "hybrid"):
+      if arm == "spec-t1":
+        clip = F.one_hot(reference[..., 0].long(), 9).to(x.dtype)
+        phase = reference[..., 1:2] / reference[..., 2:3]
+      else:
+        clip, phase = self.coordinates(h)
+        if self.detach_explicit:
+          clip, phase = clip.detach(), phase.detach()
+      if intervention in ("true-id", "true-both", "wrong-id"):
+        clip = F.one_hot(
+          (reference[..., 0].long() + int(intervention == "wrong-id")) % 9, 9
+        ).to(x.dtype)
+      if intervention in ("true-phase", "true-both", "phase-shift"):
+        phase = (reference[..., 1:2] + offset).clamp_min(0).minimum(
+          reference[..., 2:3]
+        ) / reference[..., 2:3]
+      x = torch.cat((x, clip, fourier(phase, self.frequencies)), -1)
+      if arm == "hybrid" and intervention != "zero-residual":
+        extra = self.residual(h)
+    elif arm == "known-clip":
+      clip = (reference[..., 0].long() + int(intervention == "wrong-id")) % 9
+      x = torch.cat((x, h, F.one_hot(clip, 9).to(x.dtype)), -1)
+    elif arm in DETACHED:
+      physical, future = self.estimator_outputs(h)
+      estimates = torch.cat(
+        (physical[..., :43], physical[..., 43:].sigmoid(), future), -1
+      )
+      x = torch.cat((x, F.linear(estimates.detach(), self.projection)), -1)
+    elif arm != "t0":
+      x = torch.cat((x, h), -1)
+    initial = self.trunk[0](x)
+    if extra is not None:
+      initial = initial + extra
+    latent = self.trunk[5](
+      self.trunk[4](self.trunk[3](self.trunk[2](self.trunk[1](initial))))
+    )
+    return self.trunk[6](latent), latent, h
+
+  @staticmethod
+  def _intervene(
+    clip: torch.Tensor,
+    frame: torch.Tensor,
+    reference: torch.Tensor,
+    intervention: str,
+    offset: int,
+  ) -> tuple[torch.Tensor, torch.Tensor]:
+    if intervention in ("true-id", "true-both", "wrong-id"):
+      clip = (reference[..., 0].long() + int(intervention == "wrong-id")) % 9
+    if intervention in ("true-phase", "true-both", "phase-shift"):
+      frame = (reference[..., 1] + offset).clamp_min(0).minimum(reference[..., 2])
+    return clip, frame
+
+  def observe(
+    self,
+    raw: torch.Tensor,
+    state: MemoryState,
+    replay: torch.Tensor | None = None,
+    intervention: str = "none",
+    dense: bool = False,
+  ):
+    state = dict(state)
+    x = self.normalizer(raw)
+    if self.has_history:
+      past = select_rows(
+        state["seen"], state["history"], raw[:, None].expand(-1, 2, -1)
+      )
+      state["history"] = torch.cat((past[:, 1:], raw[:, None]), 1)
+      state["seen"] = torch.ones_like(state["seen"])
+      prop = torch.cat((self.normalizer(past), x[:, None]), 1).flatten(1)
+    else:
+      prop = x
+    h = x[:, :0]
+    eviction = torch.full_like(raw[:, 0], NO_EVICTION, dtype=torch.uint8)
+    if self.recurrent:
+      encoded = self.estimator_normalizer(raw) if self.arm in DETACHED else x
+      _, hidden = self.gru(encoded.unsqueeze(0), state["h"].unsqueeze(0))
+      h = state["h"] = hidden.squeeze(0)
+    if self.memory_mode is not None:
+      fast, slow, state, eviction = self.memory(
+        x, raw, state, replay, intervention, dense
+      )
+      if self.graft is None:
+        prop, h = fast, slow
+      else:
+        h = h + self.graft_projection(slow)
+    staged = self._staged_coordinates(h, state) if self.arm == "staged" else None
+    return prop, h, staged, state, eviction
+
+  def step(
+    self,
+    x: torch.Tensor,
+    state: MemoryState,
+    reference: torch.Tensor,
+    intervention: str = "none",
+    offset: int = 0,
+    calibration: bool = False,
+  ):
+    prop, h, staged, state, slot = self.observe(x, state, intervention=intervention)
+    action, latent, h = self.action_features(
+      prop,
+      h,
+      reference,
+      staged,
+      intervention=intervention,
+      offset=offset,
+      calibration=calibration,
+    )
+    return action, latent, h, state, slot
+
+
+class BlindDeploymentActor(nn.Module):
+  """Pure sensor policy. All episode state is explicit and supplied by the caller."""
+
+  def __init__(self, core: PolicyCore):
+    super().__init__()
+    if core.arm in ORACLES:
+      raise ValueError(
+        f"{core.arm} needs oracle inputs and cannot be exported as blind"
+      )
+    self.core = core
+
+  def init_state(self, batch_size: int, device: torch.device | str) -> MemoryState:
+    return self.core.initial(torch.zeros(batch_size, 93, device=device))
+
+  def step(
+    self, x93: torch.Tensor, state: MemoryState
+  ) -> tuple[torch.Tensor, MemoryState]:
+    prop, hidden, staged, state, _ = self.core.observe(x93, state, dense=True)
+    action, _, _ = self.core.action_features(prop, hidden, x93[:, :0], staged)
+    return action, state
+
+
+class _ScriptedExport(nn.Module):
+  initial_state: dict[str, torch.Tensor]
+
+  def __init__(self, traced, initial: MemoryState):
+    super().__init__()
+    self.traced = traced
+    self.initial_state = initial
+
+  @torch.jit.export
+  def init_state(
+    self, batch_size: int, device: torch.device
+  ) -> dict[str, torch.Tensor]:
+    state: dict[str, torch.Tensor] = {}
+    for name, value in self.initial_state.items():
+      state[name] = (
+        value.to(device).expand([batch_size] + list(value.shape[1:])).clone()
+      )
+    return state
+
+  @torch.jit.export
+  def step(
+    self,
+    x93: torch.Tensor,
+    state: dict[str, torch.Tensor],
+  ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    return self.traced.step(x93, state)
+
+
+def export_actor(core: PolicyCore, path: Path) -> None:
+  actor = BlindDeploymentActor(deepcopy(core).cpu().eval())
+  with torch.no_grad():
+    x = torch.zeros(1, 93)
+    state = actor.init_state(1, "cpu")
+    traced = torch.jit.trace_module(actor, {"step": (x, state)}, strict=False)
+    torch.jit.script(_ScriptedExport(traced, state)).save(str(path))

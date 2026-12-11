@@ -288,7 +288,12 @@ class BaseViewer(ABC):
       with torch.no_grad():
         obs = self.env.get_observations()
         actions = self.policy(obs)
-        self.env.step(actions)
+        step_ret = self.env.step(actions)
+        if isinstance(step_ret, tuple) and len(step_ret) >= 3:
+          dones = step_ret[2] | step_ret[3] if len(step_ret) == 5 else step_ret[2]
+          reset_fn = getattr(self.policy, "reset", None)
+          if reset_fn is not None and isinstance(dones, torch.Tensor):
+            reset_fn(dones)
         self._step_count += 1
         self._stats_steps += 1
         return True

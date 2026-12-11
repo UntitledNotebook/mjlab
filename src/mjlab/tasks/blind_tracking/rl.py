@@ -1,0 +1,816 @@
+"""RSL-RL 5.4.2 PPO with frozen rollout statistics and causal actor replay."""
+
+import hashlib
+from dataclasses import dataclass, field
+from itertools import chain
+from pathlib import Path
+from typing import Any, cast
+
+import torch
+from rsl_rl.algorithms import PPO
+from rsl_rl.env import VecEnv
+from rsl_rl.models import MLPModel
+from rsl_rl.modules import GaussianDistribution
+from rsl_rl.storage import RolloutStorage
+from rsl_rl.utils import split_and_pad_trajectories, unpad_trajectories
+from tensordict import TensorDict
+from torch import nn
+from torch.distributed import distributed_c10d as dist
+from torch.nn import functional as F
+
+from mjlab.rl import MjlabOnPolicyRunner, RslRlOnPolicyRunnerCfg, RslRlPpoAlgorithmCfg
+from mjlab.rl.vecenv_wrapper import RslRlVecEnvWrapper
+from mjlab.utils.torch import configure_torch_backends
+
+from .bayes import BayesEmission
+from .mdp import motion
+from .memory import MemoryState
+from .odometry import odometry_loss
+from .policy import DETACHED, FrozenRolloutNormalizer, PolicyCore, export_actor, mlp
+from .targets import FUTURE_ARMS, AuxiliaryHeads, ReferenceTargets
+
+
+def observation(obs: TensorDict, key: str | tuple[str, ...]) -> torch.Tensor:
+  return cast(torch.Tensor, obs[key])
+
+
+def independent_seed(seed: int, rank: int, purpose: str) -> int:
+  digest = hashlib.blake2b(f"{seed}:{rank}:{purpose}".encode(), digest_size=8)
+  return int.from_bytes(digest.digest(), "little") % (2**32 - 1)
+
+
+@dataclass
+class BlindOptions:
+  arm: str = "blind"
+  full: bool = False
+  include_nav: bool = False
+  aux_weight: float = 0.1
+  aux_grad_cap: bool = False
+  detach_explicit: bool = False
+  graft: str | None = None
+
+
+@dataclass
+class BlindRunnerCfg(RslRlOnPolicyRunnerCfg):
+  blind: BlindOptions = field(default_factory=BlindOptions)
+
+
+def make_runner_cfg(options: BlindOptions) -> BlindRunnerCfg:
+  return BlindRunnerCfg(
+    experiment_name="blind_tracking",
+    logger="tensorboard",
+    upload_model=False,
+    num_steps_per_env=192 if options.full else 24,
+    max_iterations=625 if options.full else 2500,
+    save_interval=125 if options.full else 500,
+    blind=options,
+    algorithm=RslRlPpoAlgorithmCfg(
+      class_name="mjlab.tasks.blind_tracking.rl:BlindAuxPPO",
+      entropy_coef=0.005,
+    ),
+  )
+
+
+class BlindActor(nn.Module):
+  def __init__(self, options: BlindOptions):
+    super().__init__()
+    self.core = PolicyCore(
+      options.arm,
+      options.full,
+      include_nav=options.include_nav,
+      detach_explicit=options.detach_explicit,
+      graft=options.graft,
+    )
+    self.distribution = GaussianDistribution(29)
+    self.state: MemoryState = {}
+
+  def forward(self, obs: TensorDict) -> torch.Tensor:
+    x = observation(obs, "actor")
+    if not self.state:
+      self.state = self.core.initial(x)
+    action, _, _, self.state, _ = self.core.step(x, self.state, self.reference(obs))
+    return action
+
+  def reset(self, dones: torch.Tensor | None = None) -> None:
+    self.state = {} if dones is None else self.core.reset_state(self.state, dones)
+
+  def reference(self, obs: TensorDict) -> torch.Tensor:
+    if self.core.arm == "t0":
+      return observation(obs, "geometry")
+    return cast(torch.Tensor, obs.get("reference", observation(obs, "actor")[..., :0]))
+
+  @property
+  def output_std(self):
+    return self.distribution.std
+
+
+class BlindCritic(nn.Module):
+  def __init__(self, width: int):
+    super().__init__()
+    self.normalizer = FrozenRolloutNormalizer(width)
+    self.net = mlp(width, 1)
+
+  def forward(self, obs: TensorDict) -> torch.Tensor:
+    return self.net(self.normalizer(obs["critic"]))
+
+  def get_hidden_state(self) -> None:
+    return None
+
+  def reset(self, hidden_state=None) -> None:
+    del hidden_state
+
+
+def padded_gru(
+  gru: nn.GRU, x: torch.Tensor, dones: torch.Tensor, first: torch.Tensor
+) -> torch.Tensor:
+  padded, masks = split_and_pad_trajectories(x, dones)
+  starts = F.pad(dones[:-1, :, 0].bool(), (0, 0, 1, 0), value=True)
+  time, env = starts.T.nonzero(as_tuple=True)[::-1]
+  hidden = torch.where((time == 0)[:, None], first[env], 0.0)
+  output, _ = gru(cast(torch.Tensor, padded), hidden.unsqueeze(0))
+  return cast(torch.Tensor, unpad_trajectories(output, masks))
+
+
+def rectangular_history(
+  raw: torch.Tensor,
+  dones: torch.Tensor,
+  state: MemoryState,
+) -> torch.Tensor:
+  frames = torch.cat((state["history"].transpose(0, 1), raw), dim=0)
+  previous = frames[1:-1]
+  second = frames[:-2]
+  reset = torch.cat((~state["seen"][None], dones[:-1, :, 0].bool()), dim=0)
+  previous = torch.where(reset[..., None], raw, previous)
+  old_reset = F.pad(reset[:-1], (0, 0, 1, 0), value=False)
+  second = torch.where(old_reset[..., None], previous, second)
+  second = torch.where(reset[..., None], raw, second)
+  return torch.stack((second, previous, raw), dim=-2)
+
+
+def rank_mean(x: torch.Tensor) -> torch.Tensor:
+  if dist.is_initialized():
+    dist.all_reduce(x)
+    x /= dist.get_world_size()
+  return x
+
+
+def gradients(loss: torch.Tensor, parameters: list[nn.Parameter]) -> torch.Tensor:
+  derivatives = torch.autograd.grad(
+    loss, parameters, retain_graph=True, allow_unused=True
+  )
+  return rank_mean(
+    torch.cat(
+      [
+        (torch.zeros_like(param) if grad is None else grad).flatten()
+        for param, grad in zip(parameters, derivatives, strict=True)
+      ]
+    )
+  )
+
+
+def zero_participation(parameters: list[nn.Parameter]) -> torch.Tensor:
+  return 0.0 * torch.stack([param.sum() for param in parameters]).sum()
+
+
+class BlindAuxPPO(PPO):
+  """Use RSL storage and return computation; own the recurrent replay contract."""
+
+  @staticmethod
+  def construct_algorithm(obs: TensorDict, env: VecEnv, cfg: dict, device: str):
+    configure_torch_backends(allow_tf32=False)
+    env = cast(RslRlVecEnvWrapper, env)
+    options = BlindOptions(**cfg["blind"])
+    settings = dict(cfg["algorithm"])
+    settings.pop("class_name")
+    settings.pop("share_cnn_encoders")
+    cfg["algorithm"]["rnd_cfg"] = None
+    return BlindAuxPPO(
+      obs,
+      env,
+      options,
+      cfg["num_steps_per_env"],
+      device=device,
+      multi_gpu_cfg=cfg["multi_gpu"],
+      **settings,
+    )
+
+  def __init__(
+    self,
+    obs: TensorDict,
+    env: RslRlVecEnvWrapper,
+    options: BlindOptions,
+    steps: int,
+    *,
+    device: str,
+    **settings: Any,
+  ):
+    actor = BlindActor(options).to(device)
+    critic = BlindCritic(obs["critic"].shape[-1]).to(device)
+    storage = RolloutStorage(
+      "rl", env.num_envs, steps, obs.exclude("aux_targets"), [env.num_actions], device
+    )
+    self.data = cast(TensorDict, storage.observations)
+    storage.actions_log_prob = storage.actions_log_prob.double()
+    if "aux_targets" in obs:
+      targets = cast(TensorDict, obs["aux_targets"])
+      self.data["aux_targets"] = TensorDict(
+        {
+          key: cast(torch.Tensor, value).new_zeros((steps, *value.shape))
+          for key, value in targets.items()
+        },
+        batch_size=(steps, env.num_envs),
+      )
+    super().__init__(
+      cast(MLPModel, actor), cast(MLPModel, critic), storage, device=device, **settings
+    )
+    self.blind_actor = actor
+    self.blind_critic = critic
+    self.core = actor.core
+    self.options = options
+    self.env = env
+    if "aux_targets" in obs and env.num_envs % self.num_mini_batches:
+      raise ValueError("Per-rank environment count must be divisible by minibatches")
+    width = 40 if options.include_nav else 36
+    arm = options.arm
+    has_memory = self.core.memory_mode is not None
+    self.aux = AuxiliaryHeads(arm, self.core.seconds, width, has_memory).to(device)
+    self.ref_targets = None
+    if arm == "future-pose":
+      self.ref_targets = ReferenceTargets(motion(env.unwrapped), 12, (5, 15))
+    elif has_memory or arm in FUTURE_ARMS:
+      offsets = (1, 4, 8, 16) if has_memory else (1, 2, 4, 8, 16)
+      self.ref_targets = ReferenceTargets(motion(env.unwrapped), width, offsets)
+
+    self.estimator_parameters: list[nn.Parameter] = []
+    self.odom_parameters: list[nn.Parameter] = []
+    if arm in DETACHED:
+      self.estimator_parameters = list(
+        chain(
+          self.core.gru.parameters(),
+          self.core.estimate_physical.parameters(),
+          self.core.estimate_future.parameters(),
+        )
+      )
+    if self.core.memory_mode == "odom":
+      self.odom_parameters = list(self.core.memory.odometer.parameters())
+    separate = {id(param) for param in self.estimator_parameters + self.odom_parameters}
+    self.actor_parameters = [
+      p
+      for p in chain(actor.parameters(), self.aux.parameters())
+      if id(p) not in separate and p.requires_grad
+    ]
+    self.value_parameters = list(critic.parameters())
+    self.optimizer = torch.optim.Adam(
+      self.actor_parameters + self.value_parameters, lr=self.learning_rate
+    )
+    self.estimator_optimizer = (
+      torch.optim.Adam(self.estimator_parameters, lr=1e-3)
+      if self.estimator_parameters
+      else None
+    )
+    self.odom_optimizer = (
+      torch.optim.Adam(self.odom_parameters, lr=1e-3) if self.odom_parameters else None
+    )
+    self.evictions = torch.full(
+      (steps, env.num_envs), 255, device=device, dtype=torch.uint8
+    )
+    self.action_rng = torch.Generator(device=device)
+    self.rollout_state: MemoryState = {}
+    self.last_obs: TensorDict | None = None
+    self.latent_teacher: BlindActor | None = None
+    self.latent_labels = torch.empty(
+      steps, env.num_envs, 256 if arm == "t0-latent" else 0, device=device
+    )
+    self.completed_updates = 0
+    self.last_ratio_error = 0.0
+    self.last_grad_metrics: dict[str, float] = {}
+    self.bayes = (
+      BayesEmission(self.core.seconds).to(device) if arm == "staged" else None
+    )
+    self.bayes_optimizer = (
+      torch.optim.Adam(self.bayes.parameters(), lr=1e-3) if self.bayes else None
+    )
+    self.action_rng.manual_seed(
+      independent_seed(env.cfg.seed or 0, self.gpu_global_rank, "action")
+    )
+
+  def act(self, obs: TensorDict) -> torch.Tensor:
+    # Simulator observations can alias tensors mutated in auto-reset.
+    saved = obs.clone()
+    self.transition.observations = saved
+    x = observation(saved, "actor")
+    if not self.blind_actor.state:
+      self.blind_actor.state = self.core.initial(x)
+    if self.storage.step == 0:
+      self.rollout_state = {
+        name: value.clone() for name, value in self.blind_actor.state.items()
+      }
+    mean, _, _, self.blind_actor.state, slot = self.core.step(
+      x, self.blind_actor.state, self.blind_actor.reference(saved)
+    )
+    self.evictions[self.storage.step].copy_(slot)
+    distribution = self.blind_actor.distribution
+    distribution.update(mean)
+    actions = mean + distribution.std * torch.randn(
+      mean.shape, generator=self.action_rng, device=mean.device
+    )
+    self.transition.actions = actions
+    self.transition.values = self.blind_critic(saved)
+    self.transition.distribution_params = distribution.params
+    self.transition.actions_log_prob = gaussian_log_prob(
+      actions, mean, distribution.std
+    )
+    if self.latent_teacher is not None:
+      teacher = self.latent_teacher
+      if not teacher.state:
+        teacher.state = teacher.core.initial(x)
+      _, label, _, teacher.state, _ = teacher.core.step(
+        x, teacher.state, observation(saved, "geometry")
+      )
+      self.latent_labels[self.storage.step].copy_(label)
+    self.accumulate(saved)
+    return actions
+
+  def accumulate(self, obs: TensorDict) -> None:
+    x = observation(obs, "actor")
+    critic = observation(obs, "critic")
+    self.core.normalizer.accumulate(x)
+    self.blind_critic.normalizer.accumulate(critic)
+    if self.core.arm == "t0":
+      self.core.geometry_normalizer.accumulate(observation(obs, "geometry"))
+    if self.core.arm in DETACHED:
+      self.core.estimator_normalizer.accumulate(x)
+    if "aux_targets" in obs:
+      self.aux.physical_stats.accumulate(
+        observation(obs, ("aux_targets", "physical"))[..., :43]
+      )
+    if self.core.arm == "dynamics":
+      self.aux.dynamics_stats.accumulate(critic[..., 810:874])
+
+  def commit(self) -> None:
+    for module in chain(
+      self.blind_actor.modules(), self.blind_critic.modules(), self.aux.modules()
+    ):
+      if isinstance(module, FrozenRolloutNormalizer):
+        module.commit()
+
+  def process_env_step(
+    self,
+    obs: TensorDict,
+    rewards: torch.Tensor,
+    dones: torch.Tensor,
+    extras: dict,
+  ) -> None:
+    rewards = rewards.clone()
+    if "time_outs" in extras:
+      assert self.transition.values is not None
+      rewards += self.gamma * self.transition.values.squeeze(-1) * extras["time_outs"]
+    self.transition.rewards = rewards
+    self.transition.dones = dones
+    self.storage.add_transition(self.transition)
+    self.transition.clear()
+    self.blind_actor.reset(dones)
+    if self.latent_teacher is not None:
+      self.latent_teacher.reset(dones)
+    if self.storage.step == self.storage.num_transitions_per_env:
+      self.last_obs = obs.clone()
+
+  def blocks(self):
+    width = self.storage.num_envs // self.num_mini_batches
+    for start in range(0, self.storage.num_envs, width):
+      yield slice(start, start + width)
+
+  def replay(self, rows: slice, *, calibration: bool = False):
+    obs = cast(TensorDict, self.data[:, rows])
+    state = {name: value[rows] for name, value in self.rollout_state.items()}
+    return self.replay_block(
+      obs,
+      self.storage.dones[:, rows],
+      state,
+      self.evictions[:, rows],
+      calibration=calibration,
+    )
+
+  def replay_block(
+    self,
+    obs: TensorDict,
+    dones: torch.Tensor,
+    state: MemoryState,
+    evictions: torch.Tensor,
+    *,
+    calibration: bool = False,
+  ):
+    core = self.core
+    raw = observation(obs, "actor")
+    ref = self.blind_actor.reference(obs)
+    if calibration and core.arm == "staged":
+      ref = observation(obs, "reference")
+    if core.memory_mode is None:
+      prop = core.normalizer(raw)
+      if core.has_history:
+        prop = core.normalizer(rectangular_history(raw, dones, state)).flatten(-2)
+      h = raw[..., :0]
+      if core.recurrent:
+        normalized = (
+          core.estimator_normalizer(raw)
+          if core.arm in DETACHED
+          else (core.normalizer(raw))
+        )
+        if raw.shape[0] <= 24:
+          h = padded_gru(core.gru, normalized, dones, state["h"])
+        else:
+          hidden = state["h"][None]
+          outputs = []
+          for t in range(raw.shape[0]):
+            output, hidden = core.gru(normalized[t : t + 1], hidden)
+            outputs.append(output)
+            hidden = torch.where(dones[t].bool()[None], 0.0, hidden)
+          h = torch.cat(outputs)
+      staged = None
+      beliefs, pace = [], []
+      if core.arm == "staged":
+        state = {key: state[key] for key in ("belief", "frame", "calls")}
+        clips, frames = [], []
+        for step, hidden in enumerate(h):
+          clip, frame = core._staged_coordinates(hidden, state)
+          clips.append(clip)
+          frames.append(frame)
+          beliefs.append(state["belief"] + 2 * core.belief_update(hidden).tanh())
+          pace.append(state["frame"])
+          state = core.reset_state(state, dones[step])
+        staged = torch.stack(clips), torch.stack(frames)
+      mean, _, features = core.action_features(
+        prop, h, ref, staged, calibration=calibration
+      )
+      if staged is not None:
+        features = torch.cat(
+          (features, torch.stack(beliefs), torch.stack(pace)[..., None]), -1
+        )
+      return mean, features
+
+    props, features, clips, frames, belief, correction, slow = (
+      [],
+      [],
+      [],
+      [],
+      [],
+      [],
+      [],
+    )
+    for t in range(raw.shape[0]):
+      prop, h, staged, state, _ = core.observe(raw[t], state, evictions[t])
+      props.append(prop)
+      features.append(h)
+      if staged is not None:
+        clips.append(staged[0])
+        frames.append(staged[1])
+        belief.append(state["belief"] + 2 * core.belief_update(h).tanh())
+        correction.append(state["frame"])
+      if core.graft is not None:
+        slow.append(state["slow_readout"])
+      state = core.reset_state(state, dones[t])
+    stage = (torch.stack(clips), torch.stack(frames)) if clips else None
+    mean, _, h = core.action_features(
+      torch.stack(props), torch.stack(features), ref, stage, calibration=calibration
+    )
+    if belief:
+      h = torch.cat((h, torch.stack(belief), torch.stack(correction)[..., None]), -1)
+    if slow:
+      h = torch.cat((h, torch.stack(slow)), -1)
+    return mean, h
+
+  def auxiliary(self, rows: slice, h: torch.Tensor):
+    obs = cast(TensorDict, self.data[:, rows])
+    assert self.last_obs is not None
+    indices = observation(obs, ("aux_targets", "indices"))
+    target, mask = (
+      (None, None) if self.ref_targets is None else self.ref_targets.batch(indices)
+    )
+    next_obs = torch.cat(
+      (
+        observation(obs, "critic")[1:, :, 810:874],
+        observation(self.last_obs, "critic")[None, rows, 810:874],
+      ),
+      0,
+    )
+    physical = observation(obs, ("aux_targets", "physical"))
+    shared = h[..., :512] if self.core.arm == "staged" else h
+    loss = self.aux.core_loss(
+      self.core,
+      shared,
+      indices,
+      physical,
+      target,
+      mask,
+      self.storage.actions[:, rows],
+      next_obs,
+      ~self.storage.dones[:, rows, 0].bool(),
+      self.latent_labels[:, rows],
+    )
+    if self.core.arm == "staged":
+      clips, frame, _, age = indices.unbind(-1)
+      belief = F.cross_entropy(
+        h[..., 512:521].flatten(0, 1), clips.flatten(), reduction="none"
+      ).view_as(frame)
+      weights = torch.where(age < 15, 3.0, 1.0)
+      pace_error = h[..., 521] - frame
+      valid = (age >= 10) & (pace_error.detach().abs() <= 8)
+      pace = F.smooth_l1_loss(
+        pace_error, torch.zeros_like(pace_error), reduction="none"
+      )
+      loss = loss + 0.1 * (
+        (belief * weights).sum() / weights.sum()
+        + (pace * valid).sum() / valid.sum().clamp_min(1)
+      )
+      if self.core.graft is not None:
+        loss = loss + self.aux.memory_loss(h[..., 522:], physical, target, mask)
+    return loss
+
+  def _optimizer_step(self, optimizer, parameters, loss, value_parameters=()):
+    combined = [*parameters, *value_parameters]
+    optimizer.zero_grad(set_to_none=True)
+    if self.is_multi_gpu:
+      loss = loss + zero_participation(combined)
+    loss.backward()
+    if self.is_multi_gpu:
+      flat = rank_mean(torch.cat([p.grad.flatten() for p in combined]))
+      offset = 0
+      for parameter in combined:
+        size = parameter.numel()
+        parameter.grad.copy_(flat[offset : offset + size].view_as(parameter))
+        offset += size
+    nn.utils.clip_grad_norm_(parameters, self.max_grad_norm)
+    if value_parameters:
+      nn.utils.clip_grad_norm_(value_parameters, self.max_grad_norm)
+    optimizer.step()
+
+  def _ratio(self, actions, mean, rows):
+    distribution = self.blind_actor.distribution
+    distribution.update(mean)
+    log_prob = gaussian_log_prob(actions, mean, distribution.std)
+    return (log_prob - self.storage.actions_log_prob[:, rows, 0]).exp().float()
+
+  @torch.no_grad()
+  def check_ratio(self) -> float:
+    errors = []
+    for rows in self.blocks():
+      mean, _ = self.replay(rows)
+      ratio = self._ratio(self.storage.actions[:, rows], mean, rows)
+      errors.append((ratio - 1).abs().amax())
+    error = torch.stack(errors).amax()
+    if self.is_multi_gpu:
+      dist.all_reduce(error, op=dist.ReduceOp.MAX)
+    value = float(error)
+    if value >= 1e-5:
+      raise RuntimeError(f"Pre-update PPO replay ratio drift {value:.8g} exceeds 1e-5")
+    return value
+
+  def _encoder_parameters(self) -> list[nn.Parameter]:
+    if self.core.recurrent and self.core.arm not in DETACHED:
+      return list(self.core.gru.parameters())
+    if self.core.memory_mode is not None:
+      return list(self.core.memory.chunk_encoder.parameters())
+    return []
+
+  def grad_weight(self, policy, auxiliary, cap: float | None):
+    parameters = self._encoder_parameters()
+    if not parameters:
+      return self.options.aux_weight
+    gp = gradients(policy, parameters)
+    ga = gradients(auxiliary, parameters)
+    p_norm, a_norm = gp.norm(), ga.norm()
+    cosine = (gp @ ga) / (p_norm * a_norm).clamp_min(1e-8)
+    self.last_grad_metrics = {
+      "encoder_policy_norm": float(p_norm),
+      "encoder_aux_norm": float(a_norm),
+      "encoder_grad_cosine": float(cosine),
+    }
+    return (
+      min(self.options.aux_weight, cap * float(p_norm / (a_norm + 1e-8)))
+      if cap is not None
+      else self.options.aux_weight
+    )
+
+  def update(self) -> dict[str, float]:
+    self.last_grad_metrics = {}
+    self.last_ratio_error = self.check_ratio()
+    st = self.storage
+    old_parameters = st.distribution_params
+    assert old_parameters is not None
+    metrics: dict[str, torch.Tensor] = {}
+    for epoch in range(self.num_learning_epochs):
+      for mb, rows in enumerate(self.blocks()):
+        mean, h = self.replay(rows)
+        ratio = self._ratio(st.actions[:, rows], mean, rows)
+        current = self.blind_actor.distribution
+        advantage = st.advantages[:, rows, 0]
+        if self.normalize_advantage_per_mini_batch:
+          advantage = (advantage - advantage.mean()) / (advantage.std() + 1e-8)
+        loss_policy = -torch.minimum(
+          ratio * advantage,
+          ratio.clamp(1 - self.clip_param, 1 + self.clip_param) * advantage,
+        ).mean()
+        obs = st.observations[:, rows]
+        values = self.blind_critic(obs)
+        clipped = st.values[:, rows] + (values - st.values[:, rows]).clamp(
+          -self.clip_param, self.clip_param
+        )
+        loss_value = (values - st.returns[:, rows]).square()
+        if self.use_clipped_value_loss:
+          loss_value = loss_value.maximum((clipped - st.returns[:, rows]).square())
+        loss_value = loss_value.mean()
+        entropy = current.entropy.mean()
+        with torch.no_grad():
+          kl = rank_mean(
+            current.kl_divergence(
+              tuple(p[:, rows] for p in old_parameters), current.params
+            ).mean()
+          )
+          if self.schedule == "adaptive":
+            if kl > self.desired_kl * 2:
+              self.learning_rate = max(1e-5, self.learning_rate / 1.5)
+            elif 0 < kl < self.desired_kl / 2:
+              self.learning_rate = min(1e-2, self.learning_rate * 1.5)
+            self.optimizer.param_groups[0]["lr"] = self.learning_rate
+        aux = h.sum() * 0.0
+        if self.estimator_optimizer is None:
+          aux = self.auxiliary(rows, h)
+        beta = self.options.aux_weight
+        if aux.requires_grad and (
+          self.options.aux_grad_cap
+          or (epoch == mb == 0 and self.completed_updates % 10 == 0)
+        ):
+          beta = self.grad_weight(
+            loss_policy, aux, 0.5 if self.options.aux_grad_cap else None
+          )
+        loss = (
+          loss_policy + self.value_loss_coef * loss_value - self.entropy_coef * entropy
+        )
+        self._optimizer_step(
+          self.optimizer,
+          [p for p in self.actor_parameters if p.requires_grad],
+          loss + beta * aux,
+          self.value_parameters,
+        )
+        for key, val in (
+          ("value", loss_value),
+          ("surrogate", loss_policy),
+          ("entropy", entropy),
+          ("aux", aux),
+          ("kl", kl),
+        ):
+          metrics[key] = metrics.get(key, torch.zeros_like(val)) + val.detach()
+    diagnostics = self.update_separate()
+    self.commit()
+    st.clear()
+    self.completed_updates += 1
+    count = self.num_learning_epochs * self.num_mini_batches
+    return {
+      **{key: float(val) / count for key, val in metrics.items()},
+      **self.last_grad_metrics,
+      **diagnostics,
+      "preupdate_ratio_error": self.last_ratio_error,
+    }
+
+  def update_separate(self) -> dict[str, float]:
+    metrics = {}
+    if self.estimator_optimizer is not None:
+      fixed = next(self.blocks())
+      with torch.no_grad():
+        old, _ = self.replay(fixed)
+      losses = []
+      for rows in self.blocks():
+        _, h = self.replay(rows)
+        loss = self.auxiliary(rows, h)
+        self._optimizer_step(self.estimator_optimizer, self.estimator_parameters, loss)
+        losses.append(loss.detach())
+      with torch.no_grad():
+        new, _ = self.replay(fixed)
+        std = self.blind_actor.distribution.std
+        metrics["estimator_action_kl"] = float(
+          ((new - old).square() / (2 * std.square())).sum(-1).mean()
+        )
+      metrics["estimator_loss"] = float(torch.stack(losses).mean())
+    if self.odom_optimizer is not None:
+      losses = [self._update_odometry(rows) for rows in self.blocks()]
+      metrics["odometry_loss"] = float(torch.stack(losses).mean())
+    if self.bayes is not None and self.bayes_optimizer is not None:
+      x = observation(self.data, "actor").flatten(0, 1)
+      indices = observation(self.data, ("aux_targets", "indices")).flatten(0, 1)
+      rows = torch.randint(
+        len(x), (min(2048, len(x)),), device=x.device, generator=self.action_rng
+      )
+      shuffle = torch.randperm(rows.numel(), device=x.device, generator=self.action_rng)
+      loss = self.bayes.fit_loss(self.core.normalizer(x[rows]), indices[rows], shuffle)
+      self._optimizer_step(self.bayes_optimizer, list(self.bayes.parameters()), loss)
+      metrics["bayes_emission_loss"] = float(loss.detach())
+    return metrics
+
+  def _update_odometry(self, rows: slice) -> torch.Tensor:
+    assert self.last_obs is not None and self.odom_optimizer is not None
+    odometer = self.core.memory.odometer
+    obs = cast(TensorDict, self.data[:, rows])
+    raw = torch.cat(
+      (
+        observation(obs, "actor"),
+        observation(self.last_obs, "actor")[None, rows],
+      ),
+      0,
+    )
+    physical = torch.cat(
+      (
+        observation(obs, ("aux_targets", "physical")),
+        observation(self.last_obs, ("aux_targets", "physical"))[None, rows],
+      ),
+      0,
+    )
+    quat = physical[..., 48:52]
+    w, x, y, z = quat.unbind(-1)
+    heading = torch.atan2(2 * (x * y + w * z), 1 - 2 * (y.square() + z.square()))
+    target = torch.cat((physical[..., 45:47], heading[..., None]), -1)
+    dones = self.storage.dones[:, rows, 0].bool()
+    state = {
+      name: value[rows]
+      for name, value in self.rollout_state.items()
+      if name.startswith("odom_")
+    }
+    poses, contacts = [], []
+    for index, frame in enumerate(raw.unbind(0)):
+      logits, state = odometer(frame, state)
+      poses.append(state["odom_pose"])
+      contacts.append(logits)
+      if index < dones.shape[0]:
+        state = self.core.reset_state(state, dones[index])
+    loss = odometry_loss(
+      torch.stack(poses), target, torch.stack(contacts), physical[..., 43:45], dones
+    )
+    self._optimizer_step(self.odom_optimizer, self.odom_parameters, loss)
+    return loss.detach()
+
+  def broadcast_parameters(self) -> None:
+    for tensor in chain(
+      self.blind_actor.state_dict().values(),
+      self.blind_critic.state_dict().values(),
+      self.aux.state_dict().values(),
+    ):
+      dist.broadcast(tensor, src=0)
+    if self.bayes is not None:
+      for tensor in self.bayes.state_dict().values():
+        dist.broadcast(tensor, src=0)
+
+  def save(self) -> dict:
+    data = super().save()
+    data.update(
+      aux_state_dict=self.aux.state_dict(),
+      completed_updates=self.completed_updates,
+      estimator_optimizer=(
+        self.estimator_optimizer.state_dict() if self.estimator_optimizer else None
+      ),
+      odom_optimizer=self.odom_optimizer.state_dict() if self.odom_optimizer else None,
+      bayes=self.bayes.state_dict() if self.bayes else None,
+      bayes_optimizer=self.bayes_optimizer.state_dict()
+      if self.bayes_optimizer
+      else None,
+    )
+    return data
+
+  def load(self, loaded_dict: dict, load_cfg: dict | None, strict: bool) -> bool:
+    result = super().load(loaded_dict, load_cfg, strict)
+    self.aux.load_state_dict(loaded_dict["aux_state_dict"], strict=strict)
+    self.completed_updates = loaded_dict["completed_updates"]
+    if self.estimator_optimizer is not None and loaded_dict["estimator_optimizer"]:
+      self.estimator_optimizer.load_state_dict(loaded_dict["estimator_optimizer"])
+    if self.odom_optimizer is not None and loaded_dict["odom_optimizer"]:
+      self.odom_optimizer.load_state_dict(loaded_dict["odom_optimizer"])
+    if self.bayes is not None and loaded_dict.get("bayes") is not None:
+      self.bayes.load_state_dict(loaded_dict["bayes"])
+      assert self.bayes_optimizer is not None
+      self.bayes_optimizer.load_state_dict(loaded_dict["bayes_optimizer"])
+    self.blind_actor.reset()
+    return result
+
+
+class BlindTrackingRunner(MjlabOnPolicyRunner):
+  @property
+  def blind_algorithm(self) -> BlindAuxPPO:
+    return cast(BlindAuxPPO, self.alg)
+
+  def learn(self, num_learning_iterations: int, init_at_random_ep_len: bool = False):
+    super().learn(
+      num_learning_iterations,
+      init_at_random_ep_len=init_at_random_ep_len
+      and not self.blind_algorithm.options.full,
+    )
+
+  def export_policy_to_jit(self, path: str, filename: str = "policy.pt") -> None:
+    export_actor(self.blind_algorithm.core, Path(path) / filename)
+
+
+def gaussian_log_prob(
+  actions: torch.Tensor, mean: torch.Tensor, std: torch.Tensor
+) -> torch.Tensor:
+  # Accurate summation matters when testing ratios near unity across GEMM shapes.
+  scale = std.double()
+  return (
+    -0.5 * ((actions.double() - mean.double()) / scale).square() - scale.log()
+  ).sum(-1)
