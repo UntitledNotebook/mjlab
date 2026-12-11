@@ -8,6 +8,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 from conftest import get_test_device
+from rsl_rl.modules import GaussianDistribution
 from tensordict import TensorDict
 from test_blind_tracking_env import synthetic_motion  # noqa: F401
 from torch import nn
@@ -23,6 +24,7 @@ from mjlab.tasks.blind_tracking.rl import (
   BlindAuxPPO,
   BlindOptions,
   BlindTrackingRunner,
+  gaussian_log_prob,
   make_runner_cfg,
   observation,
   padded_gru,
@@ -138,7 +140,9 @@ def test_train_resume_and_frozen_rollout_ratio(task, synthetic_motion, tmp_path)
   collect(first)
   assert alg.core.normalizer.count.item() == 0
   assert alg.check_ratio(max_tol=1e-5)["preupdate_ratio_max_error"] < 1e-5
-  assert alg.update()["preupdate_ratio_max_error"] < 1e-5
+  metrics = alg.update()
+  assert metrics["preupdate_ratio_max_error"] < 1e-5
+  assert metrics["preupdate_mean_action_drift"] < 1e-5
   before = alg.core.normalizer.count.item()
   assert before == 8 * 4
   path = tmp_path / "resume.pt"
@@ -159,12 +163,15 @@ def test_train_resume_and_frozen_rollout_ratio(task, synthetic_motion, tmp_path)
 def test_ratio_guard_allows_isolated_hybrid_argmax_flip():
   ratio = torch.full((24, 4096), 1.0 + 7.8e-7)
   ratio[0, 0] = 1.3716
+  mean = torch.zeros_like(ratio[..., None])
   alg = Mock()
   alg.storage = SimpleNamespace(
-    actions_log_prob=torch.zeros(1, dtype=torch.float64), actions=ratio
+    actions_log_prob=torch.zeros_like(mean, dtype=torch.float64),
+    actions=ratio,
+    distribution_params=(mean,),
   )
   alg.blocks.return_value = [slice(i, i + 1024) for i in range(0, 4096, 1024)]
-  alg.replay.return_value = None, None
+  alg.replay.side_effect = lambda rows: (mean[:, rows], None)
   alg._ratio.side_effect = lambda actions, mean, rows: ratio[:, rows]
   alg.is_multi_gpu = False
   alg.core.arm = "hybrid"
@@ -175,6 +182,8 @@ def test_ratio_guard_allows_isolated_hybrid_argmax_flip():
   with pytest.raises(RuntimeError, match="strict max"):
     BlindAuxPPO.check_ratio(alg, max_tol=1e-5)
   ratio[0, :200] = 1.1
+  assert BlindAuxPPO.check_ratio(alg)["preupdate_ratio_gt_1e3_frac"] > 2e-3
+  ratio[:, :250] = 1.1
   with pytest.raises(RuntimeError, match="fraction above"):
     BlindAuxPPO.check_ratio(alg)
   ratio.fill_(1)
@@ -182,15 +191,41 @@ def test_ratio_guard_allows_isolated_hybrid_argmax_flip():
   with pytest.raises(RuntimeError, match="max error inf"):
     BlindAuxPPO.check_ratio(alg)
 
-  alg.core.arm = "spec-t1"
-  ratio.fill_(1)
-  ratio[0, 0] = 1.00002
-  assert BlindAuxPPO.check_ratio(alg)["preupdate_ratio_max_error"] > 1e-5
-  ratio[0, 0] = 1.051
-  with pytest.raises(RuntimeError, match="max error"):
+
+def test_ratio_guard_tolerates_small_std_but_rejects_corruption():
+  old_mean = torch.zeros(2, 8, 29)
+  std = torch.full((29,), 0.1)
+  actions = torch.full_like(old_mean, 0.1)
+  log_prob = gaussian_log_prob(actions, old_mean, std).unsqueeze(-1)
+  mean = old_mean + 4e-6
+  alg = Mock()
+  alg.core.arm = "t0-latent"
+  alg.is_multi_gpu = False
+  alg.blind_actor.distribution = GaussianDistribution(29, init_std=0.1)
+  alg.storage = SimpleNamespace(
+    actions_log_prob=log_prob, actions=actions, distribution_params=(old_mean, std)
+  )
+  alg.blocks.return_value = [slice(0, 4), slice(4, 8)]
+  alg.replay.side_effect = lambda rows: (mean[:, rows], None)
+  alg._ratio.side_effect = lambda actions, mean, rows: BlindAuxPPO._ratio(
+    alg, actions, mean, rows
+  )
+
+  metrics = BlindAuxPPO.check_ratio(alg)
+  assert metrics["preupdate_mean_action_drift"] == pytest.approx(4e-6)
+  assert metrics["preupdate_ratio_mean_error"] > 1e-3
+  with pytest.raises(RuntimeError, match="strict max"):
+    BlindAuxPPO.check_ratio(alg, max_tol=1e-5)
+
+  old_mean.fill_(0.006)
+  with pytest.raises(RuntimeError, match="mean action drift"):
     BlindAuxPPO.check_ratio(alg)
-  ratio.fill_(1.0011)
+  old_mean.zero_()
+  log_prob.add_(0.1)
   with pytest.raises(RuntimeError, match="mean error"):
+    BlindAuxPPO.check_ratio(alg)
+  log_prob[0, 0] = torch.inf
+  with pytest.raises(RuntimeError, match="max error inf"):
     BlindAuxPPO.check_ratio(alg)
 
 

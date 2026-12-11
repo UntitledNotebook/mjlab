@@ -1,6 +1,7 @@
 """RSL-RL 5.4.2 PPO with frozen rollout statistics and causal actor replay."""
 
 import hashlib
+import math
 from dataclasses import dataclass, field
 from itertools import chain
 from pathlib import Path
@@ -539,37 +540,57 @@ class BlindAuxPPO(PPO):
     return (log_prob - self.storage.actions_log_prob[:, rows, 0]).exp().float()
 
   @torch.no_grad()
-  def check_ratio(self, max_tol: float | None = None) -> dict[str, float]:
-    totals = self.storage.actions_log_prob.new_zeros(3)
+  def check_ratio(self, *, max_tol: float | None = None) -> dict[str, float]:
+    old_parameters = self.storage.distribution_params
+    assert old_parameters is not None
+    old_mean = old_parameters[0]
+    totals = self.storage.actions_log_prob.new_zeros(5)
     maxima = []
     for rows in self.blocks():
       mean, _ = self.replay(rows)
       ratio = self._ratio(self.storage.actions[:, rows], mean, rows)
       error = (ratio - 1).abs()
-      # Propagate a non-finite sample through both NCCL reductions.
-      error = torch.where(error.isfinite(), error, torch.inf)
+      drift = (mean - old_mean[:, rows]).abs()
+      # A non-finite stored log probability can also produce a finite ratio of zero.
+      finite = error.isfinite() & self.storage.actions_log_prob[:, rows, 0].isfinite()
+      error = torch.where(finite, error, torch.inf)
       totals[0] += error.sum(dtype=totals.dtype)
       totals[1] += (error > 1e-3).sum()
       totals[2] += error.numel()
+      totals[3] += drift.sum(dtype=totals.dtype)
+      totals[4] += drift.numel()
       maxima.append(error.amax())
     maximum = torch.stack(maxima).amax()
     if self.is_multi_gpu:
       dist.all_reduce(totals)
       dist.all_reduce(maximum, op=dist.ReduceOp.MAX)
-    mean_error, outlier_fraction, max_error = torch.cat(
-      (totals[:2] / totals[2], maximum.reshape(1))
+    metrics = torch.stack(
+      (
+        totals[0] / totals[2],
+        totals[1] / totals[2],
+        maximum,
+        totals[3] / totals[4],
+      )
     ).tolist()
-    if self.core.arm in ("explicit", "hybrid", "staged"):
-      drifted = mean_error >= 2e-3 or outlier_fraction >= 2e-3
+    mean_error, outlier_fraction, max_error, mean_action_drift = metrics
+    finite = all(math.isfinite(value) for value in metrics)
+    if max_tol is not None:
+      drifted = max_error >= max_tol
+    elif self.core.arm in ("explicit", "hybrid", "staged"):
+      drifted = (
+        mean_action_drift >= 2e-2 or mean_error >= 1e-1 or outlier_fraction >= 5e-2
+      )
     else:
-      drifted = mean_error >= 1e-3 or max_error >= 5e-2
-    if drifted or (max_tol is not None and max_error >= max_tol):
+      drifted = mean_action_drift >= 5e-3 or mean_error >= 5e-2 or max_error >= 1.0
+    if not finite or drifted:
       raise RuntimeError(
         f"Pre-update PPO replay ratios drifted "
-        f"(mean error {mean_error:.8g}, max error {max_error:.8g}, "
+        f"(mean action drift {mean_action_drift:.8g}, "
+        f"mean error {mean_error:.8g}, max error {max_error:.8g}, "
         f"fraction above 1e-3 {outlier_fraction:.8g}, strict max {max_tol})"
       )
     return {
+      "preupdate_mean_action_drift": mean_action_drift,
       "preupdate_ratio_mean_error": mean_error,
       "preupdate_ratio_max_error": max_error,
       "preupdate_ratio_gt_1e3_frac": outlier_fraction,

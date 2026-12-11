@@ -395,7 +395,12 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
       manifest["global_transitions"] = (iteration + 1) * global_envs * steps
       manifest["session_transitions"] = (iteration + 1 - start) * global_envs * steps
       assert writer is not None
-      if args.profile or iteration < 5 or (iteration + 1) % 10 == 0:
+      if (
+        phase == TrainingPhase.PPO
+        or args.profile
+        or iteration < 5
+        or (iteration + 1) % 10 == 0
+      ):
         print(json.dumps(record), flush=True)
       for key, value in record.items():
         if isinstance(value, (int, float)):

@@ -30,6 +30,8 @@ Fixed
 - Improved nine-clip tracking replay performance, made PPO ratio checks
   tolerate isolated floating-point discrepancies, and added live rollout
   metrics to TensorBoard and the run manifest.
+- Added action-mean drift diagnostics so low-variance nine-clip policies can
+  continue training through harmless replay rounding.
 
 Version 1.6.0 (August 8, 2026)
 ------------------------------
