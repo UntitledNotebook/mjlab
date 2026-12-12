@@ -256,6 +256,26 @@ def test_reset_decoder_masks_clip_boundaries_and_clamps_scope():
   assert (clip.item(), frame.item()) == (8, 1499)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA TorchScript fusion")
+@torch.no_grad()
+def test_reset_moe_cuda_preserves_half_frame_rounding(tmp_path):
+  core = PolicyCore("reset-moe", True)
+  layer = core.reset_estimator.net[-1]
+  assert isinstance(layer, torch.nn.Linear) and layer.bias is not None
+  layer.weight.zero_()
+  layer.bias.fill_(-100)
+  # Anchors 4240 and 4256 with mass 27/32 and 5/32 yield 4242.5 exactly.
+  layer.bias[265:267] = torch.tensor([27.0, 5.0]).log()
+  path = tmp_path / "actor.pt"
+  export_actor(core, path)
+  actor = torch.jit.load(str(path), map_location="cuda:0")
+  x = torch.zeros(2, 93, device="cuda:0")
+  state = actor.init_state(len(x), x.device)
+  for _ in range(3):
+    _, fresh = actor.step(x, state)
+    assert fresh["frame"].tolist() == [4242, 4242]
+
+
 def test_clip_direction_uses_recording_basename():
   assert clip_direction("lch_fixed_v5/nishizhen_001_zhenghuibo") == "nishizhen"
   assert clip_direction("lch_fixed_v5/shunshizhen_001_zhangchenming") == "shunshizhen"

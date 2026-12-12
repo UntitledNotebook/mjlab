@@ -262,8 +262,9 @@ class ResetEstimator(nn.Module):
     indices = clip[:, None] * self.bins + bins.clamp(0, self.bins - 1)
     values = logits.gather(1, indices)
     values = values.masked_fill((bins < 0) | (bins >= self.bins), -torch.inf)
-    frame = (self.spacing * (values.softmax(1) * bins).sum(1)).round().long()
-    return clip, frame.clamp(0, self.scope_frames - 1)
+    frame = self.spacing * (values.softmax(1) * bins).sum(1)
+    # Preserve ties-to-even. The CUDA TorchScript fuser rounds half frames up.
+    return clip, frame.round_().long().clamp(0, self.scope_frames - 1)
 
   def forward(
     self,
