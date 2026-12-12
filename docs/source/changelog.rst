@@ -22,6 +22,9 @@ Added
 - Added the nine-clip ``reset-moe`` policy. Use ``--arm reset-moe --recipe reset-fit
   --oracle-run PATH`` to fit a joint-based reset estimator and package it with a
   frozen MoE-T1 controller from the same task.
+- Added optional ``--reset-refine bin-ridge`` for nine-clip reset fitting. It
+  estimates the starting frame inside the selected bin using joint sensors
+  and keeps the original first-bin decoder.
 - Added grounded jump sampling, paired continuation runs, a jump-window assay
   for full nine-clip T0 policies, and episode-level phase jitter for MoE-T1
   distillation. Use ``--ppo-kl-limit`` to bound actor changes each epoch

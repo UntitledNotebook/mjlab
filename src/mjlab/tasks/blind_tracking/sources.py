@@ -23,11 +23,13 @@ def source_manifest(checkpoint: Path, arm: str, task: str, fingerprints: dict) -
   return manifest
 
 
-def saved_preview(path: str) -> str:
+def saved_option(path: str, key: str) -> str:
   run = checkpoint_path(path).parent
-  return json.loads((run / "run_manifest.json").read_text())["options"].get(
-    "t0_preview", "none"
-  )
+  return json.loads((run / "run_manifest.json").read_text())["options"].get(key, "none")
+
+
+def saved_preview(path: str) -> str:
+  return saved_option(path, "t0_preview")
 
 
 def load_source(
@@ -36,7 +38,10 @@ def load_source(
   checkpoint = checkpoint_path(path)
   manifest = source_manifest(checkpoint, arm, task, fingerprints)
   options = BlindOptions(
-    arm, task == FULL_TASK, t0_preview=manifest["options"].get("t0_preview", "none")
+    arm,
+    task == FULL_TASK,
+    t0_preview=manifest["options"].get("t0_preview", "none"),
+    reset_refine=manifest["options"].get("reset_refine", "none"),
   )
   data = torch.load(checkpoint, map_location=device, weights_only=True)
   options.validate_preview(data)

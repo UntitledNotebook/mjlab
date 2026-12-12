@@ -21,6 +21,7 @@ from mjlab.tasks.blind_tracking.policy import (
   ResetEstimator,
   export_actor,
 )
+from mjlab.tasks.blind_tracking.reset_fit import fit_bin_ridge
 from mjlab.tasks.blind_tracking.rl import BlindActor, BlindOptions, observation
 from mjlab.utils.torch import configure_torch_backends
 
@@ -177,19 +178,26 @@ def test_export_metadata_poison_and_causal_invariance(arm, tmp_path):
         assert b".npz" not in code
 
 
-@pytest.mark.parametrize("arm", ("mem-odom", "reset-moe"))
-def test_standalone_export_executes_in_isolated_process(tmp_path, arm):
+@pytest.mark.parametrize(
+  ("arm", "refine"),
+  (("mem-odom", "none"), ("reset-moe", "none"), ("reset-moe", "bin-ridge")),
+)
+def test_standalone_export_executes_in_isolated_process(tmp_path, arm, refine):
   path = tmp_path / "actor.pt"
-  export_actor(PolicyCore(arm, True), path)
+  export_actor(PolicyCore(arm, True, reset_refine=refine), path)
   isolated_export_check(path)
 
 
 @pytest.mark.parametrize("full", (False, True))
+@pytest.mark.parametrize("refine", ("none", "bin-ridge"))
 @torch.no_grad()
-def test_reset_moe_portable_clock_and_motor_parity(tmp_path, full):
+def test_reset_moe_portable_clock_and_motor_parity(tmp_path, full, refine):
   torch.manual_seed(677)
   parent = PolicyCore("moe-t1", full).eval()
-  core = PolicyCore("reset-moe", full).eval()
+  core = PolicyCore("reset-moe", full, reset_refine=refine).eval()
+  if refine == "bin-ridge":
+    core.reset_estimator.ridge.normal_(std=0.3)
+    core.reset_estimator.ridge[:, -1] = 3.25
   core.load_moe_controller(parent)
   assert not core.recurrent and not any(p.requires_grad for p in core.parameters())
   path = tmp_path / "actor.pt"
@@ -285,8 +293,69 @@ def test_reset_moe_interventions_preserve_independent_predictions():
 
 
 @torch.no_grad()
-def test_reset_decoder_masks_clip_boundaries_and_clamps_scope():
-  estimator = ResetEstimator(1500)
+def test_bin_ridge_fit_legal_windows_and_raw_sensor_decode():
+  estimator = ResetEstimator(1500, "bin-ridge")
+  k = estimator.bins
+  lengths = torch.tensor([87, 99] + [51] * 7)
+  clean = torch.full((int(lengths.sum()), 58), torch.nan)
+  clean[:37] = 0
+  clean[:37, 0] = torch.arange(37) * 0.2 + 1
+  clean[87:136] = 0
+  clean[87:136, 29] = torch.arange(49) * -0.1
+  table = fit_bin_ridge(clean, lengths, k, 16)
+  assert table.shape == (9 * k, 59) and table.dtype == torch.float32
+  assert table.isfinite().all()
+  assert not table[::k].any() and not table[4:k].any()
+  assert not table[2 * k :].any()
+  # Center 48 in clip zero has just one legal support frame (36).
+  assert table[3, 58] == -12 and not table[3, :58].any()
+  variance = torch.arange(-12, 13).float().square().mean()
+  for row, col, slope, noise in ((1, 0, 0.2, 0.0102), (k + 1, 29, -0.1, 0.0100)):
+    expected = slope * variance / (variance * slope**2 + noise / 3)
+    torch.testing.assert_close(table[row, col], expected)
+  estimator.ridge.copy_(table)
+  estimator.mean.fill_(5)
+  estimator.scale.fill_(3)
+  layer = estimator.net[-1]
+  assert isinstance(layer, torch.nn.Linear) and layer.bias is not None
+  layer.weight.zero_()
+  for c, start in enumerate((0, 87)):
+    layer.bias.fill_(-100)
+    layer.bias[c * k + 1] = 0
+    raw = torch.zeros(25, 93)
+    raw[:, 6:35] = clean[start + 4 : start + 29, :29]
+    raw[:, 35:64] = clean[start + 4 : start + 29, 29:] / 4
+    clip, frame = estimator.decode(raw)
+    assert (clip == c).all() and torch.equal(frame, torch.arange(4, 29))
+    raw[:, 6:64] *= 1000
+    assert (estimator.decode(raw)[1] == 28).all()
+
+
+@torch.no_grad()
+def test_legacy_reset_state_and_first_bin_are_unchanged():
+  legacy = BlindActor(BlindOptions("reset-moe"))
+  saved = legacy.state_dict()
+  assert not any("ridge" in key for key in saved)
+  BlindActor(BlindOptions("reset-moe", reset_refine="none")).load_state_dict(saved)
+  original = legacy.core.reset_estimator
+  layer = original.net[-1]
+  assert isinstance(layer, torch.nn.Linear) and layer.bias is not None
+  layer.weight.zero_()
+  layer.bias.fill_(-100)
+  layer.bias[original.bins : original.bins + 2] = torch.tensor([1.0, 0.0])
+  refined = ResetEstimator(1500, "bin-ridge")
+  refined.net.load_state_dict(original.net.state_dict())
+  refined.ridge.fill_(10)
+  raw = torch.randn(4, 93)
+  expected = original._scores(raw)
+  assert expected[1].tolist() == [4] * 4
+  torch.testing.assert_close(refined._scores(raw), expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("refine", ("none", "bin-ridge"))
+@torch.no_grad()
+def test_reset_decoder_masks_clip_boundaries_and_clamps_scope(refine):
+  estimator = ResetEstimator(1500, refine)
   layer = estimator.net[-1]
   assert isinstance(layer, torch.nn.Linear) and layer.bias is not None
   layer.weight.zero_()
@@ -302,9 +371,12 @@ def test_reset_decoder_masks_clip_boundaries_and_clamps_scope():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA TorchScript fusion")
+@pytest.mark.parametrize("refine", ("none", "bin-ridge"))
 @torch.no_grad()
-def test_reset_moe_cuda_preserves_half_frame_rounding(tmp_path):
-  core = PolicyCore("reset-moe", True)
+def test_reset_moe_cuda_preserves_half_frame_rounding(tmp_path, refine):
+  core = PolicyCore("reset-moe", True, reset_refine=refine)
+  if refine == "bin-ridge":
+    core.reset_estimator.ridge[265, 58] = 2.5
   layer = core.reset_estimator.net[-1]
   assert isinstance(layer, torch.nn.Linear) and layer.bias is not None
   layer.weight.zero_()

@@ -77,6 +77,7 @@ class BlindOptions:
   memory_coverage_slots: int = 0
   pose_tag_dim: int = 20
   freeze_odometer: bool = False
+  reset_refine: str = "none"
 
   def validate_preview(self, checkpoint: dict) -> None:
     if checkpoint.get("t0_preview", "none") != self.t0_preview:
@@ -130,6 +131,7 @@ class BlindActor(nn.Module):
       t0_preview=options.t0_preview,
       memory_coverage_slots=options.memory_coverage_slots,
       pose_tag_dim=options.pose_tag_dim,
+      reset_refine=options.reset_refine,
     )
     if options.freeze_odometer:
       self.core.memory.odometer.requires_grad_(False)

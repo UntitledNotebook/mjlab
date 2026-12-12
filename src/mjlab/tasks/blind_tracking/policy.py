@@ -227,15 +227,20 @@ class ClipExperts(nn.Module):
 class ResetEstimator(nn.Module):
   """Infer the first clip and frame from joints, then count actor calls."""
 
+  __constants__ = ["refine"]
   mean: torch.Tensor
   scale: torch.Tensor
   bin_offsets: torch.Tensor
+  ridge: torch.Tensor
 
-  def __init__(self, scope_frames: int):
+  def __init__(self, scope_frames: int, reset_refine: str = "none"):
     super().__init__()
     self.scope_frames = scope_frames
     self.spacing = 16
     self.bins = scope_frames // self.spacing + 2
+    self.refine = reset_refine == "bin-ridge"
+    if self.refine:
+      self.register_buffer("ridge", torch.zeros(9 * self.bins, 59))
     self.register_buffer("mean", torch.zeros(58))
     self.register_buffer("scale", torch.ones(58))
     self.register_buffer(
@@ -268,6 +273,14 @@ class ResetEstimator(nn.Module):
     frame = self.spacing * (weights * bins).sum(1)
     # Preserve ties-to-even. The CUDA TorchScript fuser rounds half frames up.
     frame_id = frame.round_().long().clamp(0, self.scope_frames - 1)
+    if self.refine:
+      # Index by joint clip/bin, using the raw (unstandardized) sensor features.
+      coeff = self.ridge.index_select(0, best)
+      delta = ((coeff[:, :58] * x).sum(1) + coeff[:, 58]).clamp(-12.0, 12.0)
+      delta.round_()
+      local = best % self.bins
+      refined = (self.spacing * local + delta.long()).clamp(0, self.scope_frames - 1)
+      frame_id = torch.where(local == 0, frame_id, refined)
     return clip, frame_id, weights, logits
 
   def decode(self, x93: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -349,6 +362,7 @@ class PolicyCore(nn.Module):
     t0_preview: str = "none",
     memory_coverage_slots: int = 0,
     pose_tag_dim: int = 20,
+    reset_refine: str = "none",
   ):
     super().__init__()
     if t0_preview != "none" and (arm != "t0" or t0_preview not in T0_PREVIEWS):
@@ -372,7 +386,7 @@ class PolicyCore(nn.Module):
     self.normalizer = FrozenRolloutNormalizer(93)
     self.register_buffer("frequencies", 2.0 ** torch.arange(11 if full else 8))
     if arm in RESET_ARMS:
-      self.reset_estimator = ResetEstimator(self.scope_frames)
+      self.reset_estimator = ResetEstimator(self.scope_frames, reset_refine)
     elif self.recurrent:
       self.gru = nn.GRU(93, 512)
     width = 279 if self.has_history else 93

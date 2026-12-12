@@ -49,6 +49,7 @@ from mjlab.tasks.blind_tracking.rl import (
 from mjlab.tasks.blind_tracking.sources import (
   checkpoint_path,
   load_source,
+  saved_option,
   saved_preview,
   source_manifest,
 )
@@ -70,6 +71,7 @@ def parse_args() -> argparse.Namespace:
   parser = argparse.ArgumentParser(description=__doc__)
   parser.add_argument("task", choices=TASKS)
   parser.add_argument("--arm", choices=ARMS, required=True)
+  parser.add_argument("--reset-refine", choices=("none", "bin-ridge"), default="none")
   parser.add_argument("--t0-preview", choices=tuple(T0_PREVIEWS), default="none")
   parser.add_argument("--seed", type=int)
   parser.add_argument("--budget", choices=("smoke", "pilot", "confirm"))
@@ -178,6 +180,8 @@ def parse_args() -> argparse.Namespace:
   if blind and args.extra_updates:
     parser.error("blind-dagger phases use the total update budget")
   fitting = args.recipe == "reset-fit"
+  if args.reset_refine != "none" and not fitting:
+    parser.error("--reset-refine requires --arm reset-moe --recipe reset-fit")
   if args.seed is None:
     args.seed = 677 if fitting else 42
   if (args.arm == "reset-moe" and not args.graft) != fitting:
@@ -245,7 +249,9 @@ def run_reset_fit(args: argparse.Namespace, log_dir: Path) -> None:
   device = "cuda:0"
   fingerprints = motion_digests(resolve_motion_file(args.motion_file))
   oracle, source = load_source(args.oracle, "moe-t1", args.task, device, fingerprints)
-  options = BlindOptions(args.arm, args.task == FULL_TASK)
+  options = BlindOptions(
+    args.arm, args.task == FULL_TASK, reset_refine=args.reset_refine
+  )
   torch.manual_seed(args.seed)
   model = BlindActor(options).to(device).eval().requires_grad_(False)
   core = model.core
@@ -389,6 +395,12 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
   ):
     raise ValueError("Strict resume cannot change graft or coverage")
   memory = args.graft is not None or args.arm.startswith("mem-")
+  reset_source = args.parent or args.graft_from
+  reset_refine = "none"
+  if prior:
+    reset_refine = prior["options"].get("reset_refine", "none")
+  elif reset_source:
+    reset_refine = saved_option(reset_source, "reset_refine")
   options = BlindOptions(
     args.arm,
     args.task == FULL_TASK,
@@ -407,6 +419,7 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
     ppo_kl_limit=args.ppo_kl_limit,
     freeze_actor_normalizer=args.freeze_actor_normalizer or args.graft is not None,
     memory_coverage_slots=args.memory_coverage_slots,
+    reset_refine=reset_refine,
     freeze_odometer=bool(
       args.odometer or (prior and prior["options"].get("freeze_odometer"))
     ),

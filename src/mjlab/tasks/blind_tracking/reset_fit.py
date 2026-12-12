@@ -28,6 +28,33 @@ def joint_defaults(device: torch.device) -> tuple[torch.Tensor, ...]:
   return default, center - radius, center + radius
 
 
+def fit_bin_ridge(
+  clean: torch.Tensor, lengths: torch.Tensor, bins: int, spacing: int
+) -> torch.Tensor:
+  """Fit affine offsets in independent clip-local windows on the CPU."""
+  features = clean.cpu().double()
+  penalty = torch.diag(features.new_tensor([0.0102] * 29 + [0.0100] * 29) / 3)
+  offsets = torch.arange(-12, 13)
+  table = torch.zeros(len(lengths), bins, 59, dtype=torch.float32)
+  for rows, clip in zip(table, features.split(lengths.tolist()), strict=True):
+    legal = len(clip) - 50
+    # The final center may lie past the legal tail, with a partial left window.
+    count = (legal - 1 + 12) // spacing
+    centers = spacing * torch.arange(1, count + 1)
+    frames = centers[:, None] + offsets
+    valid = (frames < legal).unsqueeze(-1)
+    n = valid.sum(1, keepdim=True)
+    x = clip[frames.clamp_max(legal - 1)]
+    r = offsets.double()[None, :, None]
+    mean_x = (x * valid).sum(1, keepdim=True) / n
+    mean_r = (r * valid).sum(1, keepdim=True) / n
+    x = (x - mean_x) * valid
+    w = torch.linalg.solve(x.mT @ x + n * penalty, x.mT @ (r - mean_r))
+    rows[1 : count + 1, :58] = w.squeeze(-1)
+    rows[1 : count + 1, 58] = (mean_r - mean_x @ w).flatten()
+  return table.flatten(0, 1)
+
+
 def fit_reset_estimator(
   estimator: ResetEstimator, motion_file: str, full: bool
 ) -> dict:
@@ -82,6 +109,17 @@ def fit_reset_estimator(
   torch.cuda.synchronize(device)
   elapsed = time.perf_counter() - start
   estimator.requires_grad_(False)
+  refinement = {}
+  if estimator.refine:
+    start = time.perf_counter()
+    coeff = fit_bin_ridge(clean, lengths, estimator.bins, estimator.spacing)
+    estimator.ridge.copy_(coeff)
+    duration = time.perf_counter() - start
+    elapsed += duration
+    refinement = {
+      "bin_ridge_fit_s": duration,
+      "bin_ridge_shape": list(coeff.shape),
+    }
 
   # Score an independent synthetic batch through the deployment decoder.
   features, clip, frame = sample()
@@ -97,6 +135,7 @@ def fit_reset_estimator(
     "batch_size": BATCH_SIZE,
     "synthetic_reset_examples": steps * BATCH_SIZE,
     "fit_wall_s": elapsed,
+    **refinement,
     "synthetic_validation": {
       "examples": BATCH_SIZE,
       "correct_clip": int(correct.sum()),
