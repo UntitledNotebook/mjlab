@@ -7,7 +7,7 @@ from tensordict import TensorDict
 from torch.nn import functional as F
 
 from .policy import STAGED_WARMUP_STEPS, FrozenRolloutNormalizer
-from .rl import BlindActor, BlindAuxPPO, observation, rank_mean
+from .rl import BlindActor, BlindAuxPPO, independent_seed, observation, rank_mean
 
 
 class TrainingPhase(IntEnum):
@@ -61,11 +61,48 @@ def configure_staged_parameters(alg: BlindAuxPPO, phase: TrainingPhase) -> None:
   alg.adapt_actor_normalizer = False
 
 
+class EpisodeJitter:
+  """Sample an asymmetric coordinate error only when an episode starts."""
+
+  def __init__(self, size: int, device: torch.device, seed: int):
+    self.rng = torch.Generator(device=device).manual_seed(seed)
+    # In signed order -5 through +5. Positive errors are more common.
+    self.weights = torch.tensor(
+      [30, 30, 25, 35, 60, 550, 90, 50, 40, 45, 45],
+      dtype=torch.float32,
+      device=device,
+    )
+    self.offset = torch.empty(size, device=device, dtype=torch.long)
+    self.reset(torch.ones_like(self.offset, dtype=torch.bool))
+
+  def reset(self, dones: torch.Tensor) -> None:
+    rows = dones.reshape(-1).nonzero().flatten()
+    if rows.numel():
+      self.offset[rows] = (
+        torch.multinomial(
+          self.weights, rows.numel(), replacement=True, generator=self.rng
+        )
+        - 5
+      )
+
+  def state_dict(self) -> dict:
+    return {"rng": self.rng.get_state(), "offset": self.offset.cpu().clone()}
+
+  def load_state_dict(self, state: dict) -> None:
+    self.rng.set_state(state["rng"].cpu())
+    self.offset.copy_(state["offset"])
+
+
 class StagedTraining:
   """Supervised updates read only their own rollout, never a PPO rollout."""
 
   def __init__(
-    self, alg: BlindAuxPPO, teacher: BlindActor, oracle: BlindActor | None, seed: int
+    self,
+    alg: BlindAuxPPO,
+    teacher: BlindActor,
+    oracle: BlindActor | None,
+    seed: int,
+    phase_jitter: str = "none",
   ):
     self.alg = alg
     self.labeler = teacher if oracle is None else oracle
@@ -73,10 +110,15 @@ class StagedTraining:
     self.labels = torch.empty_like(storage)
     self.label_stats = FrozenRolloutNormalizer(29, epsilon=1e-4).to(storage.device)
     self.rng = torch.Generator(device=storage.device).manual_seed(seed)
+    self.jitter = (
+      EpisodeJitter(storage.size(1), storage.device, independent_seed(seed, 0, "phase"))
+      if phase_jitter == "episode"
+      else None
+    )
 
   @torch.no_grad()
   def collect_action(self, obs: TensorDict, probability: float) -> torch.Tensor:
-    self.alg.act(obs)
+    self.alg.act(obs, self.jitter.offset if self.jitter else None)
     distribution_params = self.alg.transition.distribution_params
     assert distribution_params is not None
     student = distribution_params[0]
@@ -93,6 +135,8 @@ class StagedTraining:
 
   def reset(self, dones: torch.Tensor) -> None:
     self.labeler.reset(dones)
+    if self.jitter:
+      self.jitter.reset(dones)
 
   def update(self, phase: TrainingPhase) -> dict[str, float]:
     alg = self.alg
@@ -115,17 +159,19 @@ class StagedTraining:
           error = (mean - self.labels[:, rows]) / (self.label_stats.std + 1e-4)
           imitation = F.smooth_l1_loss(error, torch.zeros_like(error))
         auxiliary = alg.auxiliary(rows, h)
-        weight = 1.0 if staged else alg.options.aux_weight
+        weight = 1.0 if localization_only else alg.options.aux_weight
+        if not localization_only and alg.options.aux_grad_cap:
+          weight = alg.grad_weight(imitation, auxiliary)
         value_loss = imitation.new_zeros(())
         if warm_critic:
           value = alg.blind_critic(alg.data[:, rows])
           value_loss = F.mse_loss(value, alg.storage.returns[:, rows])
+          alg._optimizer_step(alg.critic_optimizer, alg.value_parameters, value_loss)
         alg._optimizer_step(
-          alg.optimizer,
+          alg.actor_optimizer,
           train_parameters,
-          imitation + weight * auxiliary + value_loss,
+          imitation + weight * auxiliary,
           imitation_parameters,
-          alg.value_parameters if warm_critic else (),
         )
         totals.append(
           torch.stack((imitation.detach(), auxiliary.detach(), value_loss.detach()))
@@ -168,4 +214,4 @@ class StagedTraining:
     action, aux, value = torch.stack(totals).mean(0).tolist()
     if warm_critic:
       diagnostics["critic_warmup_loss"] = value
-    return {"imitation": action, "aux": aux, **diagnostics}
+    return {"imitation": action, "aux": aux, **alg.last_grad_metrics, **diagnostics}

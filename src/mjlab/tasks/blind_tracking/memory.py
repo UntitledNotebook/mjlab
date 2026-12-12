@@ -220,7 +220,7 @@ class SlowMemory(nn.Module):
     x: torch.Tensor,
     dones: torch.Tensor,
     state: MemoryState,
-    evictions: torch.Tensor,
+    evictions: torch.Tensor | None,
     odom_poses: torch.Tensor | None,
   ) -> torch.Tensor:
     """Batch successive slow ticks across independent environment rows."""
@@ -275,7 +275,8 @@ class SlowMemory(nn.Module):
       if self.mode == "odom":
         assert odom_poses is not None
         tick_input["odom_pose"] = odom_poses[times, rows].detach()
-      updated, _ = self._tick(tick_input, evictions[times, rows], "none")
+      slots = None if evictions is None else evictions[times, rows]
+      updated, _ = self._tick(tick_input, slots, "none")
       readouts.append(updated["slow_readout"])
       for name, value in persistent.items():
         if name == "slow_gru":

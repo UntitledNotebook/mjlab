@@ -44,12 +44,14 @@ def make_env_cfg(
   noise: bool | None = None,
   dr: bool | None = None,
   jitter: bool | None = None,
-  sampler: Literal["uniform", "hard"] = "uniform",
+  sampler: Literal["uniform", "hard", "event-hard"] = "uniform",
   teacher_geometry: bool = False,
 ) -> ManagerBasedRlEnvCfg:
   if task not in TASKS:
     raise ValueError(f"Unknown blind tracking task {task!r}")
   full = task == FULL_TASK
+  if sampler == "event-hard" and (not full or play):
+    raise ValueError("event-hard requires full training motions")
   noise = not play if noise is None else noise
   dr = not play if dr is None else dr
   jitter = not play if jitter is None else jitter

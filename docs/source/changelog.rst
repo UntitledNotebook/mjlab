@@ -22,6 +22,10 @@ Added
 - Added the nine-clip ``reset-moe`` policy. Use ``--arm reset-moe --recipe reset-fit
   --oracle-run PATH`` to fit a joint-based reset estimator and package it with a
   frozen MoE-T1 controller from the same task.
+- Added grounded jump sampling, paired continuation runs, a jump-window assay
+  for full nine-clip T0 policies, and episode-level phase jitter for MoE-T1
+  distillation. Use ``--ppo-kl-limit`` to bound actor changes each epoch
+  while the critic continues learning.
 
 Fixed
 ^^^^^
@@ -39,7 +43,7 @@ Fixed
   recovery after consistent evidence of an adjacent-second timing error.
 - Trained staged localization independently of action imitation, froze the
   calibrated controller through DAgger, and stabilized the transition to PPO
-  with critic warmup, lower initial exploration, and a first-update KL bound.
+  with critic warmup, lower initial exploration, and an epoch-level KL bound.
 - Added nonlinear clip and second conditioning to the hierarchical timing head.
   Staged calibration now trains only the localizer on the source MoE-T1's
   rollouts, and DAgger uses that frozen controller's actions as residual labels.

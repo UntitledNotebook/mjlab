@@ -208,6 +208,16 @@ def tracking_failed(env: ManagerBasedRlEnv) -> torch.Tensor:
   )
   if cmd.cfg.sampler == "hard":
     cmd.observe_rsi(failed | NanGuard.detect_nans(env.sim.data))
+  elif cmd.events is not None:
+    finite = (
+      err["body_pos"].isfinite().all(-1)
+      & err["root_height"].isfinite()
+      & err["root_tilt"].isfinite()
+      & ~NanGuard.detect_nans(env.sim.data)
+    )
+    cmd.events.record(
+      cmd.clip_ids, cmd.time_steps, failed & finite & (cmd.forced_clips < 0)
+    )
   return failed
 
 

@@ -1,5 +1,6 @@
 """Pre-step capture, recurrent ordering, distributed moments, and resume."""
 
+from copy import deepcopy
 from dataclasses import asdict
 from datetime import timedelta
 from types import SimpleNamespace
@@ -39,6 +40,7 @@ from mjlab.tasks.blind_tracking.rl import (
   zero_participation,
 )
 from mjlab.tasks.blind_tracking.staged import (
+  EpisodeJitter,
   StagedTraining,
   TrainingPhase,
   configure_staged_parameters,
@@ -448,20 +450,20 @@ def test_staged_supervision_preserves_controller_and_warms_ppo(
     assert torch.equal(critic, old_critic) == (phase != TrainingPhase.STUDENT_DAGGER)
 
   configure_staged_parameters(alg, TrainingPhase.PPO)
-  critic_step = alg.optimizer.state[critic]["step"].clone()
+  critic_step = alg.critic_optimizer.state[critic]["step"].clone()
   alg.begin_staged_ppo()
-  assert alg.optimizer.state.keys() <= set(alg.value_parameters)
-  assert torch.equal(alg.optimizer.state[critic]["step"], critic_step)
-  assert alg.learning_rate == 3e-4
-  assert alg.optimizer.param_groups[1]["lr"] == pytest.approx(3e-5)
+  assert not alg.actor_optimizer.state
+  assert torch.equal(alg.critic_optimizer.state[critic]["step"], critic_step)
+  assert alg.learning_rate == 1e-5
+  assert alg.actor_optimizer.param_groups[1]["lr"] == pytest.approx(1e-6)
   std = alg.blind_actor.distribution.std_param
   torch.testing.assert_close(std, torch.full_like(std, 0.2))
   collect(trainer)
   metrics = alg.update()
   assert metrics["preupdate_mean_action_drift"] < 1e-5
-  assert metrics["staged_handoff_kl"] <= 2 * alg.desired_kl
+  assert metrics["accepted_kl"] <= 0.02
   collect(trainer)
-  assert "staged_handoff_kl" not in alg.update()
+  assert alg.update()["accepted_kl"] <= 0.02
   path = tmp_path / "staged-ppo.pt"
   trainer.save(str(path))
   trainer.load(str(path), map_location=trainer.device)
@@ -492,24 +494,150 @@ def test_oracle_dagger_without_oracle_uses_t0_labels():
   teacher.assert_called_once_with(obs)
 
 
-def test_staged_handoff_backtracks_only_actor(synthetic_motion):  # noqa: F811
-  trainer = runner(EXCERPT_TASK, "staged")
-  alg = trainer.blind_algorithm
-  configure_staged_parameters(alg, TrainingPhase.PPO)
-  alg.begin_staged_ppo()
-  collect(trainer)
-  bias = alg.core.trunk[-1].get_parameter("bias")
-  before = bias.detach().clone()
+def rollback_worker(rank: int, url: str):
+  torch.set_num_threads(1)
+  dist.init_process_group(
+    "gloo", rank=rank, world_size=2, init_method=url, timeout=timedelta(seconds=60)
+  )
+  torch.manual_seed(21 + rank)
+  obs = TensorDict(
+    {
+      "actor": torch.randn(4, 93),
+      "geometry": torch.randn(4, 1260),
+      "critic": torch.randn(4, 874),
+      "aux_targets": TensorDict(
+        {
+          "indices": torch.zeros(4, 4, dtype=torch.long),
+          "physical": torch.zeros(4, 52),
+        },
+        batch_size=[4],
+      ),
+    },
+    batch_size=[4],
+  )
+  env = Mock(num_envs=4, num_actions=29)
+  env.cfg.seed = 12
+  alg = BlindAuxPPO(
+    obs,
+    env,
+    BlindOptions(
+      "t0",
+      actor_lr=1e-5,
+      actor_lr_max=1e-5,
+      critic_lr=3e-4,
+      ppo_kl_limit=0.02,
+      freeze_actor_normalizer=True,
+    ),
+    3,
+    device="cpu",
+    num_learning_epochs=2,
+    num_mini_batches=2,
+    multi_gpu_cfg={"global_rank": rank, "world_size": 2},
+  )
+  alg.broadcast_parameters()
+
+  def rollout():
+    with torch.no_grad():
+      for step in range(3):
+        alg.act(obs)
+        done = torch.arange(4) == step
+        alg.process_env_step(obs, torch.randn(4), done, {})
+      alg.compute_returns(obs)
+
+  rollout()
+  assert alg.update()["accepted_epochs"] == 2
+  rollout()
+  before = deepcopy(alg.blind_actor.state_dict())
+  moments = deepcopy(alg.actor_optimizer.state_dict()["state"])
   critic = alg.value_parameters[0]
-  old_critic = critic.detach().clone()
-  with torch.no_grad():
-    bias.add_(0.2)
-  accepted, proposed, retries = alg._bound_handoff_step([bias], [before], 0.0)
-  assert proposed > 1 and retries > 0
-  assert 0 < accepted <= 2 * alg.desired_kl
-  assert accepted == pytest.approx(alg._rollout_action_kl())
-  assert not torch.equal(bias, before)
-  torch.testing.assert_close(critic, old_critic, rtol=0, atol=0)
+  original = critic.detach().clone()
+  steps = alg.critic_optimizer.state[critic]["step"].item()
+  calls = 0
+
+  def overshoot(*_):
+    nonlocal calls
+    calls += 1
+    # Only one rank sees an oversized proposal. Both must roll back.
+    if rank == 1 and calls == 2:
+      with torch.no_grad():
+        alg.core.trunk[-1].get_parameter("bias").add_(1)
+        alg.core.geometry_normalizer.mean.add_(0.01)
+        alg.core.normalizer.pending.fill_(1)
+
+  alg.actor_optimizer.register_step_post_hook(overshoot)
+  metrics = alg.update()
+  assert calls == 2 and metrics["rollback_count"] == 1
+  assert metrics["accepted_epochs"] == 0 and metrics["proposed_kl"] > 1
+  assert metrics["accepted_kl"] < 1e-9 and metrics["actor_l2_delta"] == 0
+  assert alg.learning_rate == 5e-6
+  assert not alg.core.normalizer.pending.any()
+  assert not alg.core.geometry_normalizer.count
+  torch.testing.assert_close(alg.blind_actor.state_dict(), before, rtol=0, atol=0)
+  torch.testing.assert_close(
+    alg.actor_optimizer.state_dict()["state"], moments, rtol=0, atol=0
+  )
+  assert not torch.equal(critic, original)
+  assert alg.critic_optimizer.state[critic]["step"].item() == steps + 4
+  for param in alg.actor_parameters + alg.value_parameters:
+    assert torch.equal(param, rank_mean(param.detach().clone()))
+  dist.destroy_process_group()
+
+
+def test_distributed_epoch_rollback(tmp_path):
+  spawn(rollback_worker, args=((tmp_path / "rollback").as_uri(),), nprocs=2, join=True)
+
+
+def test_jitter_distribution_subset_reset_and_rng():
+  jitter = EpisodeJitter(100000, torch.device("cpu"), 678)
+  freq = (jitter.offset + 5).bincount() / 100000
+  expected = torch.tensor([30, 30, 25, 35, 60, 550, 90, 50, 40, 45, 45]) / 1000
+  torch.testing.assert_close(freq, expected, atol=0.004, rtol=0)
+  saved = jitter.state_dict()
+  other = EpisodeJitter(100000, torch.device("cpu"), 99)
+  other.load_state_dict(saved)
+  done = torch.arange(100000) % 3 == 0
+  jitter.reset(done)
+  other.reset(done)
+  assert torch.equal(jitter.offset, other.offset)
+  assert torch.equal(jitter.offset[~done], saved["offset"][~done])
+  assert not torch.equal(jitter.offset[done], saved["offset"][done])
+
+
+@torch.no_grad()
+def test_jitter_affects_only_student_and_survives_cut(synthetic_motion):  # noqa: F811
+  trainer = runner(EXCERPT_TASK, "moe-t1", steps=1, teacher_geometry=True)
+  alg = trainer.blind_algorithm
+  teacher = BlindActor(BlindOptions("t0")).to(trainer.device)
+  supervisor = StagedTraining(alg, teacher, None, 34, phase_jitter="episode")
+  assert supervisor.jitter is not None
+  obs = trainer.env.get_observations()
+  offset = supervisor.jitter.offset
+  offset[:] = offset.new_tensor([-3, 2, -1, 4, -5, 1, -1, 2])
+  original = offset.clone()
+  ref = observation(obs, "reference")
+  ref[:, 1] = ref.new_tensor([0, 1499, 0, 500, 32, 1, 499, 400])
+  before = obs.clone()
+  for _ in range(2):
+    expected, *_ = teacher.core.step(
+      observation(obs, "actor"),
+      teacher.state or teacher.core.initial(observation(obs, "actor")),
+      teacher.reference(obs),
+    )
+    action = supervisor.collect_action(obs, 0)
+    torch.testing.assert_close(supervisor.labels[0], expected)
+    done = torch.zeros_like(offset)
+    alg.process_env_step(obs, done.float(), done, {})
+    supervisor.reset(done)
+    shifted = observation(alg.data, "reference")[0]
+    assert torch.equal(shifted[:, 1], (ref[:, 1] + original).clamp(0, 1499))
+    assert torch.equal(shifted[:, [0, 2]], ref[:, [0, 2]])
+    for key in ("critic", "geometry", ("aux_targets", "indices")):
+      assert torch.equal(observation(alg.data, key)[0], observation(before, key))
+    assert torch.equal(ref, observation(before, "reference"))
+    replayed = torch.cat([alg.replay(rows)[0][0] for rows in alg.blocks()])
+    torch.testing.assert_close(replayed, action, atol=1e-5, rtol=1e-5)
+    assert torch.equal(offset, original)
+    alg.storage.clear()
   trainer.env.close()
 
 
@@ -518,3 +646,34 @@ def test_auxiliary_data_is_not_in_model_observation_groups():
   sample = TensorDict({"actor": torch.zeros(2, 93)}, batch_size=[2])
   assert sample["actor"].shape[-1] == 93
   assert cfg.obs_groups == {"actor": ("actor",), "critic": ("critic",)}
+
+
+def test_legacy_combined_adam_restores_both_groups(synthetic_motion):  # noqa: F811
+  trainer = runner(EXCERPT_TASK, "t0")
+  alg = trainer.blind_algorithm
+  legacy = torch.optim.Adam(alg.actor_parameters + alg.value_parameters, lr=2e-5)
+  for param in (alg.actor_parameters[0], alg.value_parameters[0]):
+    param.grad = torch.ones_like(param)
+  legacy.step()
+  checkpoint = alg.save()
+  del checkpoint["critic_optimizer_state_dict"], checkpoint["guard"]
+  checkpoint["optimizer_state_dict"] = legacy.state_dict()
+  alg.load(checkpoint, None, strict=True)
+  for optimizer, param in (
+    (alg.actor_optimizer, alg.actor_parameters[0]),
+    (alg.critic_optimizer, alg.value_parameters[0]),
+  ):
+    assert optimizer.param_groups[0]["lr"] == 2e-5
+    torch.testing.assert_close(optimizer.state[param], legacy.state[param])
+  trainer.env.close()
+
+
+def test_staged_auxiliary_weight_caps_shared_gradients(synthetic_motion):  # noqa: F811
+  trainer = runner(EXCERPT_TASK, "staged")
+  alg = trainer.blind_algorithm
+  alg.options.aux_grad_cap = True
+  main = alg.core.gru.get_parameter("weight_ih_l0").sum()
+  assert alg.grad_weight(main, -10 * main) == pytest.approx(0.03)
+  assert alg.last_grad_metrics["g_cos"] == pytest.approx(-1, abs=1e-5)
+  assert alg.grad_weight(main, main) == pytest.approx(0.1)
+  trainer.env.close()

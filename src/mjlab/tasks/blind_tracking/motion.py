@@ -25,6 +25,8 @@ from mjlab.utils.lab_api.math import (
   quat_mul,
 )
 
+from .events import EventSampler
+
 if TYPE_CHECKING:
   from mjlab.entity import Entity
   from mjlab.envs import ManagerBasedRlEnv
@@ -135,6 +137,7 @@ def local_errors(
   gravity = pos.new_tensor((0, 0, -1)).expand_as(pos[:, 0])
   return {
     "root_height": (ref_pos[:, 0, 2] - pos[:, 0, 2]).abs(),
+    "signed_height": ref_pos[:, 0, 2] - pos[:, 0, 2],
     "root_tilt": (
       quat_apply_inverse(ref_quat[:, 0], gravity)
       - quat_apply_inverse(quat[:, 0], gravity)
@@ -161,7 +164,7 @@ class BlindTrackingMotionCfg(FileMotionCommandCfg):
   full: bool = False
   play: bool = False
   rsi_jitter: bool = True
-  sampler: Literal["uniform", "hard"] = "uniform"
+  sampler: Literal["uniform", "hard", "event-hard"] = "uniform"
   seed: int = 0
 
   def build(self, env: ManagerBasedRlEnv) -> BlindTrackingMotion:
@@ -177,6 +180,9 @@ class BlindTrackingMotion(CommandTerm):
     self.library = MotionLibrary(cfg.motion_file, self.device, pool_size_mib=None)
     self.slice_starts, self.slice_lengths = motion_slices(self.library, cfg.full)
     self.rng = torch.Generator(device=self.device).manual_seed(cfg.seed)
+    self.events = (
+      EventSampler(self.library, cfg.seed + 2) if cfg.sampler == "event-hard" else None
+    )
     self.jitter_rng = torch.Generator(device=self.device).manual_seed(cfg.seed + 1)
     self.env_ids = torch.arange(self.num_envs, device=self.device)
     self.clip_ids = self.env_ids % 9
@@ -296,6 +302,8 @@ class BlindTrackingMotion(CommandTerm):
     )
 
   def _sample_starts(self, clips: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    if self.events is not None:
+      return self.events.sample(clips)
     count = clips.numel()
     legal = self.slice_lengths[clips] - 50
     zero = self._uniform((count,)) < (0.25 if self.cfg.full else 0.0)

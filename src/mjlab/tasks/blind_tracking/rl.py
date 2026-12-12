@@ -2,6 +2,7 @@
 
 import hashlib
 import math
+from copy import deepcopy
 from dataclasses import dataclass, field
 from itertools import chain
 from pathlib import Path
@@ -59,6 +60,11 @@ class BlindOptions:
   graft: str | None = None
   staged_trunk_lr_scale: float = 0.1
   hierarchy_nonlinear: bool = True
+  actor_lr: float | None = None
+  actor_lr_max: float | None = None
+  critic_lr: float | None = None
+  ppo_kl_limit: float | None = None
+  freeze_actor_normalizer: bool = False
 
   def match_checkpoint_hierarchy(self, checkpoint: dict) -> None:
     if self.arm == "staged":
@@ -300,8 +306,19 @@ class BlindAuxPPO(PPO):
       if id(p) not in separate and p.requires_grad
     ]
     self.value_parameters = list(critic.parameters())
-    self.optimizer = torch.optim.Adam(
-      self.actor_parameters + self.value_parameters, lr=self.learning_rate
+    self.ppo_kl_limit = options.ppo_kl_limit
+    default_lr = self.learning_rate
+    self.actor_lr_max = options.actor_lr_max or (
+      3e-4 if self.ppo_kl_limit is not None else 1e-2
+    )
+    self.learning_rate = min(options.actor_lr or self.learning_rate, self.actor_lr_max)
+    # RSL's checkpoint API uses self.optimizer for the actor.
+    self.actor_optimizer = torch.optim.Adam(
+      self.actor_parameters, lr=self.learning_rate
+    )
+    self.optimizer = self.actor_optimizer
+    self.critic_optimizer = torch.optim.Adam(
+      self.value_parameters, lr=options.critic_lr or default_lr
     )
     self.estimator_optimizer = (
       torch.optim.Adam(self.estimator_parameters, lr=1e-3)
@@ -327,9 +344,13 @@ class BlindAuxPPO(PPO):
       steps, env.num_envs, 256 if arm == "t0-latent" else 0, device=device
     )
     self.completed_updates = 0
-    self.adapt_actor_normalizer = True
+    self.adapt_actor_normalizer = (
+      not options.freeze_actor_normalizer and self.ppo_kl_limit is None
+    )
     self.staged_ppo_started = False
-    self._staged_ppo_handoff = False
+    self.rollback_count = 0
+    self.zero_accept_streak = 0
+    self.polish_updates = 0
     self.last_grad_metrics: dict[str, float] = {}
     self.bayes = (
       BayesEmission(self.core.seconds).to(device) if arm == "staged" else None
@@ -341,9 +362,14 @@ class BlindAuxPPO(PPO):
       independent_seed(env.cfg.seed or 0, self.gpu_global_rank, "action")
     )
 
-  def act(self, obs: TensorDict) -> torch.Tensor:
+  def act(
+    self, obs: TensorDict, phase_offset: torch.Tensor | None = None
+  ) -> torch.Tensor:
     # Simulator observations can alias tensors mutated in auto-reset.
     saved = obs.clone()
+    if phase_offset is not None:
+      frame = observation(saved, "reference")[:, 1]
+      frame.add_(phase_offset).clamp_(0, self.core.scope_frames - 1)
     self.transition.observations = saved
     x = observation(saved, "actor")
     if not self.blind_actor.state:
@@ -404,10 +430,12 @@ class BlindAuxPPO(PPO):
     if self.adapt_actor_normalizer:
       self.core.normalizer.accumulate(x)
     self.blind_critic.normalizer.accumulate(critic)
-    if self.core.arm == "t0":
+    if self.adapt_actor_normalizer and self.core.arm == "t0":
       self.core.geometry_normalizer.accumulate(observation(obs, "geometry"))
-    if self.core.arm in DETACHED:
+    if self.adapt_actor_normalizer and self.core.arm in DETACHED:
       self.core.estimator_normalizer.accumulate(x)
+    if self.ppo_kl_limit is not None:
+      return
     if "aux_targets" in obs:
       self.aux.physical_stats.accumulate(
         observation(obs, ("aux_targets", "physical"))[..., :43]
@@ -416,9 +444,9 @@ class BlindAuxPPO(PPO):
       self.aux.dynamics_stats.accumulate(critic[..., 810:874])
 
   def commit(self) -> None:
-    for module in chain(
-      self.blind_actor.modules(), self.blind_critic.modules(), self.aux.modules()
-    ):
+    actor = self.blind_actor.modules() if self.adapt_actor_normalizer else ()
+    aux = self.aux.modules() if self.ppo_kl_limit is None else ()
+    for module in chain(actor, self.blind_critic.modules(), aux):
       if isinstance(module, FrozenRolloutNormalizer):
         module.commit()
 
@@ -453,6 +481,7 @@ class BlindAuxPPO(PPO):
     rows: slice,
     *,
     detach_residual: bool = False,
+    live_evictions: bool = False,
   ):
     obs = cast(TensorDict, self.data[:, rows])
     state = {name: value[rows] for name, value in self.rollout_state.items()}
@@ -460,7 +489,7 @@ class BlindAuxPPO(PPO):
       obs,
       self.storage.dones[:, rows],
       state,
-      self.evictions[:, rows],
+      None if live_evictions else self.evictions[:, rows],
       odom_poses=None if self.odom_poses is None else self.odom_poses[:, rows],
       detach_residual=detach_residual,
     )
@@ -470,7 +499,7 @@ class BlindAuxPPO(PPO):
     obs: TensorDict,
     dones: torch.Tensor,
     state: MemoryState,
-    evictions: torch.Tensor,
+    evictions: torch.Tensor | None,
     *,
     odom_poses: torch.Tensor | None = None,
     detach_residual: bool = False,
@@ -597,8 +626,11 @@ class BlindAuxPPO(PPO):
     optimizer.step()
 
   def _set_learning_rate(self, rate: float) -> None:
+    rate = min(rate, self.actor_lr_max)
     self.learning_rate = rate
-    for group in self.optimizer.param_groups:
+    if self.ppo_kl_limit is None and self.options.critic_lr is None:
+      self.critic_optimizer.param_groups[0]["lr"] = rate
+    for group in self.actor_optimizer.param_groups:
       group["lr"] = rate * group.get("lr_scale", 1.0)
 
   def _configure_staged_trunk_group(self, split: bool) -> None:
@@ -607,7 +639,7 @@ class BlindAuxPPO(PPO):
       return
     if not split:
       groups.pop()
-      groups[0]["params"] = self.actor_parameters + self.value_parameters
+      groups[0]["params"] = self.actor_parameters
       return
 
     trunk = list(self.core.trunk.parameters())
@@ -627,47 +659,57 @@ class BlindAuxPPO(PPO):
   def begin_staged_ppo(self) -> None:
     """Reset the action distribution and Adam moments for on-policy fine-tuning."""
     self.blind_actor.distribution.std_param.fill_(0.20)
-    for parameter in self.actor_parameters:
-      self.optimizer.state.pop(parameter, None)
+    self.actor_optimizer.state.clear()
     self._configure_staged_trunk_group(split=True)
-    self._set_learning_rate(3e-4)
     self.staged_ppo_started = True
-    self._staged_ppo_handoff = True
+    self.adapt_actor_normalizer = False
+    self.ppo_kl_limit = self.options.ppo_kl_limit or 0.02
+    self.actor_lr_max = self.options.actor_lr_max or 3e-5
+    self.critic_optimizer.param_groups[0]["lr"] = self.options.critic_lr or 3e-4
+    self._set_learning_rate(self.options.actor_lr or 1e-5)
 
   @torch.no_grad()
   def _rollout_action_kl(self) -> float:
-    old_parameters = self.storage.distribution_params
-    assert old_parameters is not None
+    """Global row-weighted KL from the immutable collection distribution."""
+    old = self.storage.distribution_params
+    assert old is not None
     distribution = self.blind_actor.distribution
-    divergences = []
+    modes = (False, True) if self.core.graft else (False,)
+    totals = self.storage.actions.new_zeros(len(modes) + 1, dtype=torch.float64)
     for rows in self.blocks():
-      mean, _ = self.replay(rows)
-      distribution.update(mean)
-      divergences.append(
-        distribution.kl_divergence(
-          tuple(value[:, rows] for value in old_parameters), distribution.params
-        ).mean()
-      )
-    return float(rank_mean(torch.stack(divergences).mean()))
+      params = tuple(p[:, rows].double() for p in old)
+      for index, live in enumerate(modes):
+        mean, _ = self.replay(rows, live_evictions=live)
+        distribution.update(mean)
+        candidate = tuple(p.double() for p in distribution.params)
+        divergence = distribution.kl_divergence(params, candidate)
+        totals[index] += divergence.sum()
+      totals[-1] += params[0].numel() // params[0].shape[-1]
+    if self.is_multi_gpu:
+      dist.all_reduce(totals)
+    return float(totals[:-1].max() / totals[-1])
+
+  def _actor_snapshot(self):
+    # Include nonpersistent buffers, such as pending normalization moments.
+    tensors = chain(
+      self.blind_actor.parameters(),
+      self.blind_actor.buffers(),
+      self.aux.parameters(),
+      self.aux.buffers(),
+    )
+    return (
+      [(x, x.detach().clone()) for x in tensors],
+      deepcopy(self.actor_optimizer.state_dict()),
+    )
 
   @torch.no_grad()
-  def _bound_handoff_step(
-    self, parameters: list[nn.Parameter], previous: list[torch.Tensor], prior_kl: float
-  ) -> tuple[float, float, int]:
-    # A small weight update can switch the hard phase for the rest of an episode.
-    # Backtrack the actor delta against the whole rollout, leaving the critic step.
-    proposal = kl = self._rollout_action_kl()
-    for backtracks in range(8):
-      if math.isfinite(kl) and kl <= 2 * self.desired_kl:
-        return kl, proposal, backtracks
-      for parameter, before in zip(parameters, previous, strict=True):
-        parameter.lerp_(before, 0.5)
-      kl = self._rollout_action_kl()
-    if math.isfinite(kl) and kl <= 2 * self.desired_kl:
-      return kl, proposal, 8
-    for parameter, before in zip(parameters, previous, strict=True):
-      parameter.copy_(before)
-    return prior_kl, proposal, 8
+  def _rollback(self, snapshot) -> None:
+    tensors, adam = snapshot
+    for current, saved in tensors:
+      current.copy_(saved)
+    self.actor_optimizer.load_state_dict(adam)
+    self._set_learning_rate(max(1e-6, adam["param_groups"][0]["lr"] / 2))
+    self.rollback_count += 1
 
   def _ratio(self, actions, mean, rows):
     distribution = self.blind_actor.distribution
@@ -733,125 +775,149 @@ class BlindAuxPPO(PPO):
     }
 
   def _encoder_parameters(self) -> list[nn.Parameter]:
+    params = []
     if self.core.recurrent and self.core.arm not in DETACHED:
-      return list(self.core.gru.parameters())
+      params.extend(self.core.gru.parameters())
     if self.core.memory_mode is not None:
-      return list(self.core.memory.chunk_encoder.parameters())
-    return []
+      params.extend(self.core.memory.chunk_encoder.parameters())
+    return [p for p in params if p.requires_grad]
 
-  def grad_weight(self, policy, auxiliary, cap: float | None):
+  def grad_weight(self, policy, auxiliary) -> float:
     parameters = self._encoder_parameters()
-    if not parameters:
+    if not parameters or not auxiliary.requires_grad:
       return self.options.aux_weight
     gp = gradients(policy, parameters)
     ga = gradients(auxiliary, parameters)
     p_norm, a_norm = gp.norm(), ga.norm()
     cosine = (gp @ ga) / (p_norm * a_norm).clamp_min(1e-8)
     self.last_grad_metrics = {
-      "encoder_policy_norm": float(p_norm),
-      "encoder_aux_norm": float(a_norm),
-      "encoder_grad_cosine": float(cosine),
+      "g_main_norm": float(p_norm),
+      "g_aux_norm": float(a_norm),
+      "g_cos": float(cosine),
     }
-    return (
-      min(self.options.aux_weight, cap * float(p_norm / (a_norm + 1e-8)))
-      if cap is not None
-      else self.options.aux_weight
+    if self.options.aux_grad_cap:
+      return min(0.1, 0.30 * float(p_norm / (a_norm + 1e-8)))
+    return self.options.aux_weight
+
+  def _critic_step(self, rows: slice) -> torch.Tensor:
+    st = self.storage
+    values = self.blind_critic(st.observations[:, rows])
+    loss = (values - st.returns[:, rows]).square()
+    if self.use_clipped_value_loss:
+      clipped = st.values[:, rows] + (values - st.values[:, rows]).clamp(
+        -self.clip_param, self.clip_param
+      )
+      loss = loss.maximum((clipped - st.returns[:, rows]).square())
+    loss = loss.mean()
+    self._optimizer_step(
+      self.critic_optimizer, self.value_parameters, self.value_loss_coef * loss
     )
+    return loss.detach()
+
+  def _actor_step(self, rows: slice, parameters: list[nn.Parameter], first: bool):
+    st = self.storage
+    mean, h = self.replay(rows)
+    ratio = self._ratio(st.actions[:, rows], mean, rows)
+    current = self.blind_actor.distribution
+    advantage = st.advantages[:, rows, 0]
+    if self.normalize_advantage_per_mini_batch:
+      advantage = (advantage - advantage.mean()) / (advantage.std() + 1e-8)
+    policy = -torch.minimum(
+      ratio * advantage,
+      ratio.clamp(1 - self.clip_param, 1 + self.clip_param) * advantage,
+    ).mean()
+    entropy = current.entropy.mean()
+    with torch.no_grad():
+      assert st.distribution_params is not None
+      old = tuple(p[:, rows] for p in st.distribution_params)
+      kl = rank_mean(current.kl_divergence(old, current.params).mean())
+      if self.ppo_kl_limit is None and self.schedule == "adaptive":
+        if kl > self.desired_kl * 2:
+          self._set_learning_rate(max(1e-5, self.learning_rate / 1.5))
+        elif 0 < kl < self.desired_kl / 2:
+          self._set_learning_rate(self.learning_rate * 1.5)
+    aux = policy.new_zeros(())
+    beta = self.options.aux_weight
+    if self.estimator_optimizer is None:
+      aux = self.auxiliary(rows, h)
+      if first or self.options.aux_grad_cap:
+        beta = self.grad_weight(policy, aux)
+    loss = policy - self.entropy_coef * entropy + beta * aux
+    self._optimizer_step(self.actor_optimizer, parameters, loss)
+    if self.staged_ppo_started and self.polish_updates < 10:
+      with torch.no_grad():
+        current.std_param.clamp_(0.15, 0.25)
+    return torch.stack((policy.detach(), entropy.detach(), aux.detach(), kl))
 
   def update(self) -> dict[str, float]:
-    self.last_grad_metrics = {}
+    self.last_grad_metrics = dict(g_main_norm=0.0, g_aux_norm=0.0, g_cos=0.0)
     ratio_metrics = self.check_ratio()
-    st = self.storage
-    old_parameters = st.distribution_params
-    assert old_parameters is not None
-    staged = self.core.arm == "staged"
-    actor_parameters = [p for p in self.actor_parameters if p.requires_grad]
-    handoff = self._staged_ppo_handoff
-    handoff_kl, first_proposal, backtracks = 0.0, 0.0, 0
-    metrics: dict[str, torch.Tensor] = {}
-    for epoch in range(self.num_learning_epochs):
-      for mb, rows in enumerate(self.blocks()):
-        mean, h = self.replay(rows)
-        ratio = self._ratio(st.actions[:, rows], mean, rows)
-        current = self.blind_actor.distribution
-        advantage = st.advantages[:, rows, 0]
-        if self.normalize_advantage_per_mini_batch:
-          advantage = (advantage - advantage.mean()) / (advantage.std() + 1e-8)
-        loss_policy = -torch.minimum(
-          ratio * advantage,
-          ratio.clamp(1 - self.clip_param, 1 + self.clip_param) * advantage,
-        ).mean()
-        obs = st.observations[:, rows]
-        values = self.blind_critic(obs)
-        clipped = st.values[:, rows] + (values - st.values[:, rows]).clamp(
-          -self.clip_param, self.clip_param
-        )
-        loss_value = (values - st.returns[:, rows]).square()
-        if self.use_clipped_value_loss:
-          loss_value = loss_value.maximum((clipped - st.returns[:, rows]).square())
-        loss_value = loss_value.mean()
-        entropy = current.entropy.mean()
-        with torch.no_grad():
-          kl = rank_mean(
-            current.kl_divergence(
-              tuple(p[:, rows] for p in old_parameters), current.params
-            ).mean()
-          )
-          if self.schedule == "adaptive" and (not staged or epoch != 0 or mb != 0):
-            if kl > self.desired_kl * 2:
-              self._set_learning_rate(max(1e-5, self.learning_rate / 1.5))
-            elif 0 < kl < self.desired_kl / 2:
-              self._set_learning_rate(min(1e-2, self.learning_rate * 1.5))
-        aux = h.sum() * 0.0
-        if self.estimator_optimizer is None:
-          aux = self.auxiliary(rows, h)
-        beta = 1.0 if staged else self.options.aux_weight
-        cap_auxiliary = self.options.aux_grad_cap and not staged
-        if aux.requires_grad and (
-          cap_auxiliary or (epoch == mb == 0 and self.completed_updates % 10 == 0)
-        ):
-          weight = self.grad_weight(loss_policy, aux, 0.5 if cap_auxiliary else None)
-          if not staged:
-            beta = weight
-        loss = (
-          loss_policy + self.value_loss_coef * loss_value - self.entropy_coef * entropy
-        )
-        previous = [p.detach().clone() for p in actor_parameters] if handoff else []
-        self._optimizer_step(
-          self.optimizer,
-          actor_parameters,
-          loss + beta * aux,
-          self.value_parameters,
-        )
-        if handoff:
-          handoff_kl, proposal, count = self._bound_handoff_step(
-            actor_parameters, previous, handoff_kl
-          )
-          if epoch == mb == 0:
-            first_proposal = proposal
-          backtracks += count
-        for key, val in (
-          ("value", loss_value),
-          ("surrogate", loss_policy),
-          ("entropy", entropy),
-          ("aux", aux),
-          ("kl", kl),
-        ):
-          metrics[key] = metrics.get(key, torch.zeros_like(val)) + val.detach()
-    diagnostics = self.update_separate()
-    if handoff:
-      self._staged_ppo_handoff = False
+    params = [p for p in self.actor_parameters if p.requires_grad]
+    initial = [p.detach().clone() for p in params]
+    limit = self.ppo_kl_limit
+    proposals: list[float] = []
+    accepted = 0
+    accepted_kl = 0.0
+    active = True
+    values, losses = [], []
+    for _ in range(self.num_learning_epochs):
+      snapshot = self._actor_snapshot() if active and limit is not None else None
+      for rows in self.blocks():
+        if active:
+          losses.append(self._actor_step(rows, params, not losses))
+        values.append(self._critic_step(rows))
+      if not active:
+        continue
+      if limit is not None:
+        proposed = self._rollout_action_kl()
+        proposals.append(proposed)
+        if not math.isfinite(proposed) or proposed > limit:
+          self._rollback(snapshot)
+          active = False
+          accepted_kl = self._rollout_action_kl()
+          if not math.isfinite(accepted_kl) or accepted_kl > limit:
+            raise RuntimeError(f"Restored rollout KL exceeds limit: {accepted_kl}")
+          continue
+        accepted_kl = proposed
+      accepted += 1
+
+    diagnostics = {}
+    if limit is None:
+      diagnostics = self.update_separate()
+    else:
+      if active and max(proposals) < limit / 4:
+        self._set_learning_rate(self.learning_rate * 1.2)
+      self.zero_accept_streak = 0 if accepted else self.zero_accept_streak + 1
+      self.polish_updates += 1
       diagnostics.update(
-        staged_handoff_kl=handoff_kl,
-        staged_handoff_first_proposal_kl=first_proposal,
-        staged_handoff_backtracks=backtracks,
+        accepted_kl=accepted_kl,
+        proposed_kl=proposals[-1],
+        learning_gate_failed=int(self.zero_accept_streak >= 3),
       )
+    delta = (
+      torch.stack(
+        [
+          (p.detach() - old).square().sum()
+          for p, old in zip(params, initial, strict=True)
+        ]
+      )
+      .sum()
+      .sqrt()
+    )
     self.commit()
-    st.clear()
+    self.storage.clear()
     self.completed_updates += 1
-    count = self.num_learning_epochs * self.num_mini_batches
+    policy, entropy, aux, kl = torch.stack(losses).mean(0).tolist()
     return {
-      **{key: float(val) / count for key, val in metrics.items()},
+      "value": float(torch.stack(values).mean()),
+      "surrogate": policy,
+      "entropy": entropy,
+      "aux": aux,
+      "kl": kl,
+      "accepted_epochs": accepted,
+      "rollback_count": self.rollback_count,
+      "actor_lr": self.learning_rate,
+      "actor_l2_delta": float(delta),
       **self.last_grad_metrics,
       **diagnostics,
       **ratio_metrics,
@@ -942,6 +1008,15 @@ class BlindAuxPPO(PPO):
   def save(self) -> dict:
     data = super().save()
     data.update(
+      critic_optimizer_state_dict=self.critic_optimizer.state_dict(),
+      guard={
+        "limit": self.ppo_kl_limit,
+        "actor_lr_max": self.actor_lr_max,
+        "rollback_count": self.rollback_count,
+        "zero_accept_streak": self.zero_accept_streak,
+        "polish_updates": self.polish_updates,
+        "adapt_actor_normalizer": self.adapt_actor_normalizer,
+      },
       aux_state_dict=self.aux.state_dict(),
       completed_updates=self.completed_updates,
       staged_ppo_started=self.staged_ppo_started,
@@ -956,18 +1031,58 @@ class BlindAuxPPO(PPO):
     )
     return data
 
+  def _split_legacy_adam(self, adam: dict) -> tuple[dict, dict]:
+    # The old first group ended with the critic, even with a separate trunk.
+    first, *trunk = adam["param_groups"]
+    boundary = len(first["params"]) - len(self.value_parameters)
+    actor = {**first, "params": first["params"][:boundary]}
+    critic = {**first, "params": first["params"][boundary:]}
+    ids = set(critic["params"])
+    state = adam["state"]
+    return (
+      {
+        "param_groups": [actor, *trunk],
+        "state": {k: v for k, v in state.items() if k not in ids},
+      },
+      {"param_groups": [critic], "state": {k: v for k, v in state.items() if k in ids}},
+    )
+
   def load(self, loaded_dict: dict, load_cfg: dict | None, strict: bool) -> bool:
+    restore = load_cfg is None or load_cfg.get("optimizer", False)
     self.staged_ppo_started = loaded_dict.get("staged_ppo_started", False)
-    self._staged_ppo_handoff = False
-    staged = self.core.arm == "staged"
-    if staged:
+    if self.core.arm == "staged":
       self._configure_staged_trunk_group(split=self.staged_ppo_started)
+    if restore:
+      if "critic_optimizer_state_dict" in loaded_dict:
+        critic = loaded_dict["critic_optimizer_state_dict"]
+        guard = loaded_dict["guard"]
+        self.ppo_kl_limit = guard["limit"]
+        self.actor_lr_max = guard["actor_lr_max"]
+        self.rollback_count = guard["rollback_count"]
+        self.zero_accept_streak = guard["zero_accept_streak"]
+        self.polish_updates = guard["polish_updates"]
+        self.adapt_actor_normalizer = (
+          guard["adapt_actor_normalizer"] and not self.options.freeze_actor_normalizer
+        )
+      else:
+        actor, critic = self._split_legacy_adam(loaded_dict["optimizer_state_dict"])
+        loaded_dict = {**loaded_dict, "optimizer_state_dict": actor}
+      self.critic_optimizer.load_state_dict(critic)
     result = super().load(loaded_dict, load_cfg, strict)
-    if staged and self.staged_ppo_started:
-      self.optimizer.param_groups[1]["lr_scale"] = self.options.staged_trunk_lr_scale
+    if self.staged_ppo_started:
+      self.ppo_kl_limit = self.ppo_kl_limit or 0.02
+      self.adapt_actor_normalizer = False
+      self.actor_optimizer.param_groups[1]["lr_scale"] = (
+        self.options.staged_trunk_lr_scale
+      )
+      if not restore or "guard" not in loaded_dict:
+        self.actor_lr_max = self.options.actor_lr_max or 3e-5
       self._set_learning_rate(self.learning_rate)
     self.aux.load_state_dict(loaded_dict["aux_state_dict"], strict=strict)
     self.completed_updates = loaded_dict["completed_updates"]
+    self.blind_actor.reset()
+    if not restore:
+      return result
     if self.estimator_optimizer is not None and loaded_dict["estimator_optimizer"]:
       self.estimator_optimizer.load_state_dict(loaded_dict["estimator_optimizer"])
     if self.odom_optimizer is not None and loaded_dict["odom_optimizer"]:
@@ -976,7 +1091,6 @@ class BlindAuxPPO(PPO):
       self.bayes.load_state_dict(loaded_dict["bayes"])
       assert self.bayes_optimizer is not None
       self.bayes_optimizer.load_state_dict(loaded_dict["bayes_optimizer"])
-    self.blind_actor.reset()
     return result
 
 

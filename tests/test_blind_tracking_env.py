@@ -16,6 +16,7 @@ from mjlab.rl.vecenv_wrapper import RslRlVecEnvWrapper
 from mjlab.tasks.blind_tracking import mdp
 from mjlab.tasks.blind_tracking import motion as motion_module
 from mjlab.tasks.blind_tracking.env_cfg import EXCERPT_TASK, FULL_TASK, make_env_cfg
+from mjlab.tasks.blind_tracking.events import EventSampler, find_jumps, grounded_frames
 from mjlab.tasks.blind_tracking.motion import (
   DEFAULT_MOTION_FILE,
   interpolate,
@@ -243,3 +244,90 @@ def test_real_manifest_order_if_available():
     17545,
     17545,
   ]
+
+
+def test_event_sampler_sources_and_resume(synthetic_motion):
+  library = motion_module.MotionLibrary("", "cpu", pool_size_mib=None)
+  pos = library.data["body_pos_w"]
+  for clip, offset in enumerate(library.starts.tolist()):
+    if clip not in (4, 8):
+      pos[offset + 300 : offset + 303, 0, 2] = 1.25
+      pos[offset + 900, 0, 2] = 1.17
+  events = find_jumps(library)
+  assert len(events) == 14 and events[0].peak == 300
+  assert grounded_frames(library).all()
+  sampler = EventSampler(library, 128)
+  clips = torch.randint(9, (100000,), generator=torch.Generator().manual_seed(12))
+  torch.testing.assert_close(
+    clips.bincount() / len(clips), torch.full((9,), 1 / 9), rtol=0, atol=0.004
+  )
+  # Before any failures, dynamic requests have to become uniform.
+  sampler.sample(clips[:1000])
+  assert not sampler.sources[1, :, 3].any()
+  sampler.sources.zero_()
+  sampler.record(torch.arange(9), torch.full((9,), 1500), torch.ones(9).bool())
+  saved = sampler.state_dict()
+  frames, rsi = sampler.sample(clips)
+  assert ((frames >= 0) & (frames < library.lengths[clips] - 50)).all()
+  assert not frames[~rsi].any()
+  requested, realized = sampler.sources
+  torch.testing.assert_close(
+    requested.sum(0) / len(clips),
+    torch.tensor([0.25, 0.375, 0.25, 0.125]),
+    atol=0.005,
+    rtol=0,
+  )
+  assert torch.equal(requested[:, 3], realized[:, 3])
+  assert not realized[[4, 8], 2].any()
+  mask = (clips != 4) & (clips != 8)
+  assert realized[:, 2].sum() == requested[[0, 1, 2, 3, 5, 6, 7], 2].sum()
+  # Subtract the expected uniform background inside the two approach windows.
+  background = (realized[:, 1].sum() - realized[[4, 8], 1].sum()) * 66 / 2204
+  high = ((frames >= 200) & (frames <= 265) & mask).sum() - background
+  low = ((frames >= 800) & (frames <= 865) & mask).sum() - background
+  assert float(high / low) == pytest.approx(2, abs=0.12)
+  assert ((frames >= 1375) & (frames <= 1450)).sum() >= requested[:, 3].sum()
+  sampler.load_state_dict(saved)
+  assert torch.equal(sampler.sample(clips)[0], frames)
+
+
+def test_failure_ring_wrap_grounding_and_early_fallback(synthetic_motion):
+  library = motion_module.MotionLibrary("", "cpu", pool_size_mib=None)
+  pos = library.data["body_pos_w"]
+  pos[170:200, (3, 6), 2] = 1.0
+  pos[300, 0, 2] = 1.25
+  pos[379, 0, 2] = 1.21
+  pos[459, 0, 2] = 1.18
+  assert [jump.chain_start for jump in find_jumps(library)] == [300, 300, 459]
+  sampler = EventSampler(library, 73)
+  frames = torch.arange(601)
+  sampler.record(torch.zeros_like(frames), frames, frames < 600)
+  assert sampler.head[0] == 88 and sampler.count[0] == 512
+  assert torch.equal(sampler.ring[0].roll(-88), torch.arange(88, 600))
+  left, count = sampler.windows[0, 250]
+  ground = sampler.ground[0, left : left + count]
+  assert ground[0] == 125 and ground[-1] == 200
+  assert not ((ground >= 170) & (ground < 200)).any()
+  sampler.record(torch.tensor([1]), torch.tensor([28]), torch.tensor([True]))
+  sampler.sample(torch.ones(2000, dtype=torch.long))
+  assert sampler.sources[0, 1, 3] > 0 and sampler.sources[1, 1, 3] == 0
+
+
+def test_event_failures_are_current_finite_unforced_frames(synthetic_motion):
+  cfg = make_env_cfg(FULL_TASK, sampler="event-hard", dr=False, jitter=False)
+  cfg.scene.num_envs = 4
+  env = ManagerBasedRlEnv(cfg, device=get_test_device())
+  env.reset()
+  cmd = mdp.motion(env)
+  assert cmd.events is not None
+  cmd.clip_ids.zero_()
+  cmd.start_frames[:] = cmd.start_frames.new_tensor([0, 200, 20, 30])
+  cmd.time_steps[:] = cmd.time_steps.new_tensor([55, 250, 34, 85])
+  cmd.forced_clips[2] = 0
+  err = cmd.get_step_errors()
+  err["root_height"].fill_(0.4)
+  err["root_height"][3] = torch.inf
+  mdp.tracking_failed(env)
+  assert cmd.events.count[0] == 2
+  assert cmd.events.ring[0, :2].tolist() == [55, 250]
+  env.close()

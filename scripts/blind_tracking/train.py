@@ -24,6 +24,7 @@ from mjlab.tasks.blind_tracking.env_cfg import (
   resolve_motion_file,
 )
 from mjlab.tasks.blind_tracking.evaluation import isolated_export_check
+from mjlab.tasks.blind_tracking.events import SOURCES, find_jumps
 from mjlab.tasks.blind_tracking.mdp import motion, terminal_cause
 from mjlab.tasks.blind_tracking.motion import (
   DEFAULT_MOTION_FILE,
@@ -63,7 +64,9 @@ def parse_args() -> argparse.Namespace:
   parser.add_argument("--gpus", type=int, choices=(1, 2, 4), default=1)
   parser.add_argument("--motion-file", default=DEFAULT_MOTION_FILE)
   parser.add_argument("--log-root", default="logs/blind_tracking")
-  parser.add_argument("--sampler", choices=("uniform", "hard"), default="uniform")
+  parser.add_argument(
+    "--sampler", choices=("uniform", "hard", "event-hard"), default="uniform"
+  )
   parser.add_argument("--teacher")
   parser.add_argument("--oracle", "--oracle-run")
   parser.add_argument(
@@ -71,6 +74,13 @@ def parse_args() -> argparse.Namespace:
   )
   parser.add_argument("--graft", choices=("dual", "fifo", "selective", "odom"))
   parser.add_argument("--resume")
+  parser.add_argument("--extra-updates", type=int)
+  parser.add_argument("--freeze-actor-normalizer", action="store_true")
+  parser.add_argument("--actor-lr", type=float)
+  parser.add_argument("--actor-lr-max", type=float)
+  parser.add_argument("--critic-lr", type=float)
+  parser.add_argument("--ppo-kl-limit", type=float)
+  parser.add_argument("--phase-jitter", choices=("none", "episode"), default="none")
   parser.add_argument("--future-include-nav", action="store_true")
   parser.add_argument("--aux-weight", type=float, default=0.1)
   parser.add_argument("--aux-grad-cap", action="store_true")
@@ -87,6 +97,19 @@ def parse_args() -> argparse.Namespace:
   parser.add_argument("--steps", type=int)
   parser.add_argument("--iterations", type=int)
   args = parser.parse_args()
+  if args.extra_updates is not None and (
+    not args.resume or args.iterations is not None or args.extra_updates < 1
+  ):
+    parser.error("positive --extra-updates requires --resume and excludes --iterations")
+  if args.phase_jitter == "episode" and (
+    args.recipe != "oracle-dagger" or args.arm != "moe-t1"
+  ):
+    parser.error("episode jitter requires --arm moe-t1 --recipe oracle-dagger")
+  if any(
+    v is not None and v <= 0
+    for v in (args.actor_lr, args.critic_lr, args.actor_lr_max, args.ppo_kl_limit)
+  ):
+    parser.error("learning rates and the KL limit must be positive")
   fitting = args.recipe == "reset-fit"
   if args.seed is None:
     args.seed = 677 if fitting else 42
@@ -111,9 +134,15 @@ def parse_args() -> argparse.Namespace:
     parser.error("oracle-dagger requires spec-t1 or moe-t1 and a T0 --teacher")
   if args.arm == "t0-latent" and args.teacher is None:
     parser.error("t0-latent requires a same-scope T0 --teacher")
+  if args.sampler == "event-hard" and (args.task != FULL_TASK or fitting):
+    parser.error("event-hard requires full simulator training")
   if args.sampler == "hard" and args.task != FULL_TASK:
     parser.error("hard starts are defined only for the full task")
-  if args.budget != "smoke" and any((args.global_envs, args.steps, args.iterations)):
+  if (
+    args.budget != "smoke"
+    and not args.extra_updates
+    and any((args.global_envs, args.steps, args.iterations))
+  ):
     parser.error("geometry and iteration overrides are available for smoke runs")
   return args
 
@@ -134,7 +163,7 @@ def geometry(args: argparse.Namespace) -> tuple[int, int, int, int]:
     )
   envs, steps = standard
   iterations = (625 if full else 2500) * (3 if args.budget == "confirm" else 1)
-  return envs, steps, iterations, args.epochs or 5
+  return args.global_envs or envs, args.steps or steps, iterations, args.epochs or 5
 
 
 def checkpoint_path(path: str) -> Path:
@@ -142,14 +171,19 @@ def checkpoint_path(path: str) -> Path:
   return location / "final.pt" if location.is_dir() else location
 
 
-def load_source(
-  path: str, arm: str, task: str, device: str, fingerprints: dict
-) -> tuple[BlindActor, dict]:
-  checkpoint = checkpoint_path(path)
+def source_manifest(checkpoint: Path, arm: str, task: str, fingerprints: dict) -> dict:
   manifest = json.loads((checkpoint.parent / "run_manifest.json").read_text())
   if (manifest["task"], manifest["arm"]) != (task, arm):
     raise ValueError(f"{checkpoint} is not a same-scope {arm} run")
   validate_motions(fingerprints, manifest["motion"])
+  return manifest
+
+
+def load_source(
+  path: str, arm: str, task: str, device: str, fingerprints: dict
+) -> tuple[BlindActor, dict]:
+  checkpoint = checkpoint_path(path)
+  manifest = source_manifest(checkpoint, arm, task, fingerprints)
   model = (
     BlindActor(
       BlindOptions(
@@ -228,6 +262,47 @@ def run_reset_fit(args: argparse.Namespace, log_dir: Path) -> None:
   print(f"Finished {log_dir}", flush=True)
 
 
+def rank_state(runner: BlindTrackingRunner, supervisor: StagedTraining | None) -> dict:
+  alg = runner.blind_algorithm
+  cmd = motion(alg.env.unwrapped)
+  state: dict = {
+    "actions": alg.action_rng.get_state(),
+    "rsi": cmd.rng.get_state(),
+    "jitter": cmd.jitter_rng.get_state(),
+    "failure_ema": cmd.failure_ema.cpu(),
+  }
+  if cmd.events:
+    state["events"] = cmd.events.state_dict()
+  if supervisor:
+    state["dagger"] = supervisor.rng.get_state()
+    state["label_stats"] = {
+      key: val.cpu() for key, val in supervisor.label_stats.state_dict().items()
+    }
+    if supervisor.jitter:
+      state["phase"] = supervisor.jitter.state_dict()
+  return state
+
+
+def restore_rank_state(
+  runner: BlindTrackingRunner, supervisor: StagedTraining | None, state: dict
+) -> None:
+  alg = runner.blind_algorithm
+  cmd = motion(alg.env.unwrapped)
+  alg.action_rng.set_state(state["actions"].cpu())
+  cmd.rng.set_state(state["rsi"].cpu())
+  cmd.jitter_rng.set_state(state["jitter"].cpu())
+  cmd.failure_ema.copy_(state["failure_ema"])
+  if cmd.events:
+    cmd.events.load_state_dict(state["events"])
+  if supervisor:
+    supervisor.rng.set_state(state["dagger"].cpu())
+    supervisor.label_stats.load_state_dict(state["label_stats"])
+    if supervisor.jitter:
+      supervisor.jitter.load_state_dict(state["phase"])
+      # Interrupted resumes restore RNG streams into freshly reset simulators.
+      supervisor.jitter.reset(torch.ones_like(cmd.just_reset))
+
+
 def run(args: argparse.Namespace, log_dir: Path) -> None:
   rank = int(os.environ.get("RANK", "0"))
   local_rank = int(os.environ.get("LOCAL_RANK", "0"))
@@ -267,6 +342,11 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
     args.detach_explicit,
     args.graft,
     args.staged_trunk_lr_scale,
+    actor_lr=args.actor_lr,
+    actor_lr_max=args.actor_lr_max,
+    critic_lr=args.critic_lr,
+    ppo_kl_limit=args.ppo_kl_limit,
+    freeze_actor_normalizer=args.freeze_actor_normalizer,
   )
   checkpoint = checkpoint_path(args.resume) if args.resume else None
   if checkpoint is not None and args.arm in ("staged", "hier-time"):
@@ -311,12 +391,16 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
         teacher,
         oracle,
         independent_seed(args.seed, rank, "dagger"),
+        args.phase_jitter,
       )
-  start = 0
+  start = parent_cost = 0
+  motion_term = motion(env)
+  resume_state = None
   if checkpoint is not None:
+    parent = source_manifest(checkpoint, args.arm, args.task, fingerprints)
     load_cfg = (
       None
-      if not args.graft
+      if not (args.graft or args.extra_updates)
       else {
         "actor": True,
         "critic": True,
@@ -324,10 +408,29 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
         "iteration": True,
       }
     )
-    runner.load(
-      str(checkpoint), load_cfg=load_cfg, strict=not args.graft, map_location=device
+    info = (
+      runner.load(
+        str(checkpoint), load_cfg=load_cfg, strict=not args.graft, map_location=device
+      )
+      or {}
     )
     start = alg.completed_updates
+    parent_cost = info.get(
+      "global_transitions", start * parent["global_envs"] * parent["rollout_steps"]
+    )
+    sources["parent"] = {
+      "checkpoint": str(checkpoint.resolve()),
+      "sha256": file_sha256(checkpoint),
+      "global_transitions": parent_cost,
+      "completed_updates": start,
+    }
+    if args.extra_updates:
+      iterations = start + args.extra_updates
+      env.common_step_counter = 0
+    elif load_cfg is None and "ranks" in info:
+      if len(info["ranks"]) != world_size:
+        raise ValueError("Interrupted resume needs the original number of ranks")
+      resume_state = info["ranks"][rank]
     if args.graft and start != iterations * 4 // 5:
       raise ValueError("The graft must use its parent budget's 80% checkpoint")
   if start >= iterations:
@@ -339,7 +442,25 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
   if world_size > 1:
     alg.broadcast_parameters()
   alg.train_mode()
-  obs = wrapped.get_observations()
+  if resume_state is not None:
+    restore_rank_state(runner, supervisor, resume_state)
+    obs, _ = wrapped.reset()
+  else:
+    obs = wrapped.get_observations()
+
+  def save(name: str) -> None:
+    # All ranks participate, including when only rank zero writes the file.
+    local = rank_state(runner, supervisor)
+    ranks = [local] * world_size
+    if world_size > 1:
+      dist.all_gather_object(ranks, local)
+    if rank == 0:
+      runner.current_learning_iteration = alg.completed_updates
+      cost = parent_cost + (alg.completed_updates - start) * global_envs * steps
+      runner.save(str(log_dir / name), {"ranks": ranks, "global_transitions": cost})
+
+  if args.extra_updates:
+    save("extra_0.pt")
   manifest = {
     "task": args.task,
     "arm": args.arm,
@@ -374,6 +495,8 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
     "deployment": args.arm not in ORACLES,
     "clip_lengths": motion(env).slice_lengths.tolist(),
     "completed_updates": start,
+    "global_transitions": parent_cost,
+    "session_transitions": 0,
     "metrics": [],
   }
   manifest_path = log_dir / "run_manifest.json"
@@ -382,7 +505,17 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
     write_manifest(manifest_path, manifest)
     print(f"Run directory {log_dir}", flush=True)
   exposure = torch.zeros(6, 9, device=device, dtype=torch.long)
-  motion_term = motion(env)
+  offsets = torch.tensor([0, 30, 100], device=device)
+  visits = torch.zeros((9, 3), device=device, dtype=torch.long)
+  milestones = None
+  if options.full and (args.extra_updates or motion_term.events is not None):
+    milestones = torch.zeros(
+      (9, int(motion_term.slice_lengths.max()), 3), device=device, dtype=torch.long
+    )
+    for event in find_jumps(motion_term.library):
+      for index, lag in enumerate((0, 30, 100)):
+        if event.peak + lag < milestones.size(1):
+          milestones[event.clip, event.peak + lag, index] = 1
   last_phase = None
   torch.cuda.reset_peak_memory_stats()
   for iteration in range(start, iterations):
@@ -441,6 +574,9 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
           strict=True,
         ):
           counts.scatter_add_(0, clip, mask.long())
+        if milestones is not None:
+          reached = (age[:, None] >= offsets) & (cause[:, None] != 1)
+          visits.index_add_(0, clip, milestones[clip, frame] * reached)
         position_error = motion_term.last_step_body_pos_error
         finite = position_error.isfinite()
         position_stats[0] += torch.where(finite, position_error, 0.0).sum()
@@ -470,6 +606,27 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
       scalars = supervisor.update(phase)
     torch.cuda.synchronize()
     learning = time.perf_counter() - t1
+    sampler_stats: dict = {}
+    if motion_term.events is not None:
+      events = motion_term.events
+      counts = events.sources.clone()
+      redirects = events.chain_draws.clone()
+      fills = [torch.empty_like(events.count) for _ in range(world_size)]
+      if world_size > 1:
+        dist.all_reduce(counts)
+        dist.all_reduce(redirects)
+        dist.all_gather(fills, events.count)
+      else:
+        fills = [events.count]
+      sampler_stats = {
+        "ring_fill_by_rank": torch.stack(fills).tolist(),
+        "chain_redirects": redirects.tolist(),
+      }
+      for label, group in zip(("requested", "realized"), counts, strict=True):
+        sampler_stats[f"{label}_by_clip"] = group.tolist()
+        fractions = group.sum(0) / group.sum().clamp_min(1)
+        for key, fraction in zip(SOURCES, fractions.tolist(), strict=True):
+          sampler_stats[f"{label}_{key}"] = fraction
     if rank == 0:
       reward, dones, pos_sum, pos_count, fails, ends, timeouts = rollout_stats.tolist()
       peak = torch.cuda.max_memory_allocated()
@@ -493,10 +650,13 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
         "end_count": int(ends),
         "timeout_count": int(timeouts),
         **scalars,
+        **sampler_stats,
       }
       manifest["metrics"].append(record)
       manifest["completed_updates"] = iteration + 1
-      manifest["global_transitions"] = (iteration + 1) * global_envs * steps
+      manifest["global_transitions"] = (
+        parent_cost + (iteration + 1 - start) * transitions
+      )
       manifest["session_transitions"] = (iteration + 1 - start) * global_envs * steps
       assert writer is not None
       if (
@@ -509,25 +669,38 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
       for key, value in record.items():
         if isinstance(value, (int, float)):
           writer.add_scalar(key, value, iteration + 1)
-      runner.current_learning_iteration = iteration + 1
-      if staged:
-        next_phase = training_phase(iteration + 1, iterations)
-        if (
-          phase == TrainingPhase.CALIBRATION
-          and next_phase == TrainingPhase.MIXED_DAGGER
-        ):
-          runner.save(str(log_dir / "staged-calibrated.pt"))
-        if phase == TrainingPhase.STUDENT_DAGGER and next_phase == TrainingPhase.PPO:
-          runner.save(str(log_dir / "staged-dagger.pt"))
-        if phase == TrainingPhase.PPO and iteration + 1 == iterations * 4 // 5:
-          runner.save(str(log_dir / "staged-80pct.pt"))
-      if (iteration + 1) % runner_cfg.save_interval == 0:
-        runner.save(str(log_dir / f"model_{iteration + 1}.pt"))
-      if (iteration + 1) % 25 == 0 or (iteration + 1) % runner_cfg.save_interval == 0:
-        write_manifest(manifest_path, manifest)
+    if staged:
+      next_phase = training_phase(iteration + 1, iterations)
+      if (
+        phase == TrainingPhase.CALIBRATION and next_phase == TrainingPhase.MIXED_DAGGER
+      ):
+        save("staged-calibrated.pt")
+      if phase == TrainingPhase.STUDENT_DAGGER and next_phase == TrainingPhase.PPO:
+        save("staged-dagger.pt")
+      if phase == TrainingPhase.PPO and iteration + 1 == iterations * 4 // 5:
+        save("staged-80pct.pt")
+    if args.extra_updates and iteration + 1 - start in (
+      args.extra_updates // 2,
+      args.extra_updates,
+    ):
+      save(f"extra_{iteration + 1 - start}.pt")
+    elif (iteration + 1) % runner_cfg.save_interval == 0:
+      save(f"model_{iteration + 1}.pt")
+    if rank == 0 and (
+      (iteration + 1) % 25 == 0 or (iteration + 1) % runner_cfg.save_interval == 0
+    ):
+      write_manifest(manifest_path, manifest)
 
   if world_size > 1:
     dist.all_reduce(exposure)
+  if milestones is not None:
+    if world_size > 1:
+      dist.all_reduce(visits)
+    manifest["jump_survival_by_clip"] = {
+      str(lag): count
+      for lag, count in zip((0, 30, 100), visits.T.tolist(), strict=True)
+    }
+  save("final.pt")
   if rank == 0:
     manifest["clip_exposure"] = dict(
       zip(
@@ -536,7 +709,6 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
         strict=True,
       )
     )
-    runner.save(str(log_dir / "final.pt"))
     if manifest["deployment"]:
       export_actor(alg.core, log_dir / "actor.pt")
     write_manifest(manifest_path, manifest)
