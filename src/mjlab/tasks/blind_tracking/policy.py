@@ -509,6 +509,10 @@ class PolicyCore(nn.Module):
     initial = self.trunk[0](x)
     if extra is not None:
       initial = initial + extra
+    if arm == "reset-moe":
+      # Keep TorchScript from fusing the addition with ELU after its first
+      # CUDA call. Fused ELU rounds differently on identical observations.
+      initial = initial.contiguous()
     latent = self.trunk[5](
       self.trunk[4](self.trunk[3](self.trunk[2](self.trunk[1](initial))))
     )
