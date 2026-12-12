@@ -147,6 +147,20 @@ def test_preview_exact_graft_and_teacher_round_trip(mode, tmp_path):
 
 
 @pytest.mark.usefixtures("synthetic_motion")
+def test_cosine_continuation_owns_lr_without_kl_guard():
+  trainer = runner(EXCERPT_TASK, "t0", actor_lr=3e-5, actor_lr_end=1e-6)
+  alg = trainer.blind_algorithm
+  alg.schedule = "adaptive"
+  alg.desired_kl = 1e-12
+  alg.start_lr_decay(32)
+  alg.apply_lr_ceiling()
+  collect(trainer)
+  alg.update()
+  assert alg.learning_rate == pytest.approx(3e-5)
+  trainer.env.close()
+
+
+@pytest.mark.usefixtures("synthetic_motion")
 def test_continuation_decay_preserves_rollback_on_resume():
   trainer = runner(
     EXCERPT_TASK,

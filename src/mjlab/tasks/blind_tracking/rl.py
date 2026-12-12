@@ -911,7 +911,11 @@ class BlindAuxPPO(PPO):
       assert st.distribution_params is not None
       old = tuple(p[:, rows] for p in st.distribution_params)
       kl = rank_mean(current.kl_divergence(old, current.params).mean())
-      if self.ppo_kl_limit is None and self.schedule == "adaptive":
+      if (
+        self.ppo_kl_limit is None
+        and self.lr_decay is None
+        and self.schedule == "adaptive"
+      ):
         if kl > self.desired_kl * 2:
           self._set_learning_rate(max(1e-5, self.learning_rate / 1.5))
         elif 0 < kl < self.desired_kl / 2:
