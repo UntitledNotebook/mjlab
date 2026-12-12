@@ -9,13 +9,13 @@ import numpy as np
 import torch
 from eval import make_eval_env, write_csv
 from tensordict import TensorDict
-from train import load_source
 
 from mjlab.tasks.blind_tracking.env_cfg import FULL_TASK, resolve_motion_file
 from mjlab.tasks.blind_tracking.evaluation import SUITE_SEEDS, Trial, apply_noise
 from mjlab.tasks.blind_tracking.events import Jump, find_jumps
 from mjlab.tasks.blind_tracking.motion import DEFAULT_MOTION_FILE, motion_digests
 from mjlab.tasks.blind_tracking.rl import BlindActor
+from mjlab.tasks.blind_tracking.sources import load_source
 from mjlab.tasks.scaletrack.motion import MotionLibrary
 from mjlab.utils.torch import configure_torch_backends
 
@@ -38,7 +38,9 @@ def simulate_windows(
     for i, event in enumerate(events)
     for r in range(repeats)
   ]
-  env, cmd, keys, _ = make_eval_env(args, "t0", args.motion_file, trials, args.seed)
+  env, cmd, keys, _ = make_eval_env(
+    args, "t0", args.motion_file, trials, args.seed, model.core.t0_preview
+  )
   obs, _ = env.reset()
   model.reset()
   cause = torch.zeros_like(keys)

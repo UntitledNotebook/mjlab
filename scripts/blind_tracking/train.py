@@ -24,14 +24,18 @@ from mjlab.tasks.blind_tracking.env_cfg import (
   resolve_motion_file,
 )
 from mjlab.tasks.blind_tracking.evaluation import isolated_export_check
-from mjlab.tasks.blind_tracking.events import SOURCES, find_jumps
-from mjlab.tasks.blind_tracking.mdp import motion, terminal_cause
+from mjlab.tasks.blind_tracking.events import (
+  ENTRY_OFFSETS,
+  SOURCES,
+  JumpEntries,
+  find_jumps,
+)
+from mjlab.tasks.blind_tracking.mdp import T0_PREVIEWS, motion, terminal_cause
 from mjlab.tasks.blind_tracking.motion import (
   DEFAULT_MOTION_FILE,
   BlindTrackingMotionCfg,
   file_sha256,
   motion_digests,
-  validate_motions,
 )
 from mjlab.tasks.blind_tracking.policy import ARMS, ORACLES, export_actor
 from mjlab.tasks.blind_tracking.reset_fit import fit_reset_estimator
@@ -41,6 +45,12 @@ from mjlab.tasks.blind_tracking.rl import (
   BlindTrackingRunner,
   independent_seed,
   make_runner_cfg,
+)
+from mjlab.tasks.blind_tracking.sources import (
+  checkpoint_path,
+  load_source,
+  saved_preview,
+  source_manifest,
 )
 from mjlab.tasks.blind_tracking.staged import (
   BlindDagger,
@@ -60,6 +70,7 @@ def parse_args() -> argparse.Namespace:
   parser = argparse.ArgumentParser(description=__doc__)
   parser.add_argument("task", choices=TASKS)
   parser.add_argument("--arm", choices=ARMS, required=True)
+  parser.add_argument("--t0-preview", choices=tuple(T0_PREVIEWS), default="none")
   parser.add_argument("--seed", type=int)
   parser.add_argument("--budget", choices=("smoke", "pilot", "confirm"))
   parser.add_argument("--profile", action="store_true")
@@ -84,6 +95,7 @@ def parse_args() -> argparse.Namespace:
   parser.add_argument("--freeze-actor-normalizer", action="store_true")
   parser.add_argument("--actor-lr", type=float)
   parser.add_argument("--actor-lr-max", type=float)
+  parser.add_argument("--actor-lr-end", type=float)
   parser.add_argument("--critic-lr", type=float)
   parser.add_argument("--ppo-kl-limit", type=float)
   parser.add_argument("--phase-jitter", choices=("none", "episode"), default="none")
@@ -103,6 +115,10 @@ def parse_args() -> argparse.Namespace:
   parser.add_argument("--steps", type=int)
   parser.add_argument("--iterations", type=int)
   args = parser.parse_args()
+  if args.t0_preview != "none" and args.arm != "t0":
+    parser.error("--t0-preview is exclusive to --arm t0")
+  if args.actor_lr_end is not None and not args.extra_updates:
+    parser.error("--actor-lr-end requires --extra-updates")
   if args.extra_updates is not None and (
     not args.resume or args.iterations is not None or args.extra_updates < 1
   ):
@@ -113,7 +129,13 @@ def parse_args() -> argparse.Namespace:
     parser.error("episode jitter requires --arm moe-t1 --recipe oracle-dagger")
   if any(
     v is not None and v <= 0
-    for v in (args.actor_lr, args.critic_lr, args.actor_lr_max, args.ppo_kl_limit)
+    for v in (
+      args.actor_lr,
+      args.critic_lr,
+      args.actor_lr_max,
+      args.actor_lr_end,
+      args.ppo_kl_limit,
+    )
   ):
     parser.error("learning rates and the KL limit must be positive")
   blind = args.recipe == "blind-dagger"
@@ -186,48 +208,6 @@ def geometry(args: argparse.Namespace) -> tuple[int, int, int, int]:
   envs, steps = standard
   iterations = (625 if full else 2500) * (3 if args.budget == "confirm" else 1)
   return args.global_envs or envs, args.steps or steps, iterations, args.epochs or 5
-
-
-def checkpoint_path(path: str) -> Path:
-  location = Path(path)
-  return location / "final.pt" if location.is_dir() else location
-
-
-def source_manifest(checkpoint: Path, arm: str, task: str, fingerprints: dict) -> dict:
-  manifest = json.loads((checkpoint.parent / "run_manifest.json").read_text())
-  if (manifest["task"], manifest["arm"]) != (task, arm):
-    raise ValueError(f"{checkpoint} is not a same-scope {arm} run")
-  validate_motions(fingerprints, manifest["motion"])
-  return manifest
-
-
-def load_source(
-  path: str, arm: str, task: str, device: str, fingerprints: dict
-) -> tuple[BlindActor, dict]:
-  checkpoint = checkpoint_path(path)
-  manifest = source_manifest(checkpoint, arm, task, fingerprints)
-  model = (
-    BlindActor(
-      BlindOptions(
-        arm=arm,
-        full=task == FULL_TASK,
-      )
-    )
-    .to(device)
-    .eval()
-  )
-  model.load_state_dict(
-    torch.load(checkpoint, map_location=device, weights_only=True)["actor_state_dict"]
-  )
-  model.requires_grad_(False)
-  return model, {
-    "checkpoint": str(checkpoint.resolve()),
-    "sha256": file_sha256(checkpoint),
-    "arm": arm,
-    "seed": manifest["seed"],
-    "recipe": manifest["cli"]["recipe"],
-    "global_transitions": manifest["global_transitions"],
-  }
 
 
 def write_manifest(path: Path, payload: dict) -> None:
@@ -358,12 +338,15 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
   has_supervision = (
     blind or staged or args.recipe == "oracle-dagger" or args.arm == "t0-latent"
   )
+  if args.arm == "t0" and args.resume and args.t0_preview == "none":
+    args.t0_preview = saved_preview(args.resume)
   cfg = make_env_cfg(
     args.task,
     args.arm,
     motion_file=args.motion_file,
     sampler=args.sampler,
     teacher_geometry=has_supervision,
+    t0_preview=saved_preview(args.teacher) if has_supervision else args.t0_preview,
   )
   cfg.scene.num_envs = global_envs // world_size
   cfg.seed = seed
@@ -380,6 +363,8 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
     args.staged_trunk_lr_scale,
     actor_lr=args.actor_lr,
     actor_lr_max=args.actor_lr_max,
+    actor_lr_end=args.actor_lr_end,
+    t0_preview=args.t0_preview,
     critic_lr=args.critic_lr,
     ppo_kl_limit=args.ppo_kl_limit,
     freeze_actor_normalizer=args.freeze_actor_normalizer,
@@ -485,6 +470,7 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
     }
     if args.extra_updates:
       iterations = start + args.extra_updates
+      alg.start_lr_decay(args.extra_updates)
       env.common_step_counter = 0
     elif load_cfg is None and "ranks" in info:
       if len(info["ranks"]) != world_size:
@@ -568,17 +554,13 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
     write_manifest(manifest_path, manifest)
     print(f"Run directory {log_dir}", flush=True)
   exposure = torch.zeros(6, 9, device=device, dtype=torch.long)
-  offsets = torch.tensor([0, 30, 100], device=device)
+  offsets = torch.tensor(ENTRY_OFFSETS[1:], device=device)
   visits = torch.zeros((9, 3), device=device, dtype=torch.long)
   milestones = None
+  start_sources = torch.empty((steps, env.num_envs), device=device, dtype=torch.long)
   if options.full and (args.extra_updates or motion_term.events is not None):
-    milestones = torch.zeros(
-      (9, int(motion_term.slice_lengths.max()), 3), device=device, dtype=torch.long
-    )
-    for event in find_jumps(motion_term.library):
-      for index, lag in enumerate((0, 30, 100)):
-        if event.peak + lag < milestones.size(1):
-          milestones[event.clip, event.peak + lag, index] = 1
+    milestones = JumpEntries(find_jumps(motion_term.library), motion_term.slice_lengths)
+    manifest["jump_entry_offsets"] = ENTRY_OFFSETS
   last_phase = None
   torch.cuda.reset_peak_memory_stats()
   for iteration in range(start, iterations):
@@ -615,15 +597,18 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
         obs, _ = wrapped.reset()
         alg.blind_actor.reset()
     last_phase = phase
+    alg.apply_lr_ceiling()
     rollout_std = float(alg.blind_actor.distribution.std_param.detach().mean())
     initial_lr = alg.learning_rate
     t0 = time.perf_counter()
     rollout_exposure = torch.zeros_like(exposure)
     position_stats = torch.zeros(2, device=device, dtype=torch.float64)
     with torch.no_grad():
-      for _ in range(steps):
+      for step in range(steps):
         actions = rollout_action(alg, supervisor, phase, obs, probability)
         clip, frame, _, age = obs["aux_targets", "indices"].unbind(-1)
+        if milestones is not None:
+          start_sources[step].copy_(motion_term.start_source)
         obs, reward, done, extras = wrapped.step(actions)
         alg.process_env_step(obs, reward, done, extras)
         if phase != TrainingPhase.PPO:
@@ -650,7 +635,8 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
           counts.scatter_add_(0, clip, mask.long())
         if milestones is not None:
           reached = (age[:, None] >= offsets) & (cause[:, None] != 1)
-          visits.index_add_(0, clip, milestones[clip, frame] * reached)
+          at_marker = milestones.lookup[clip, frame, 1:] != 0
+          visits.index_add_(0, clip, (at_marker & reached).long())
         position_error = motion_term.last_step_body_pos_error
         finite = position_error.isfinite()
         position_stats[0] += torch.where(finite, position_error, 0.0).sum()
@@ -703,6 +689,13 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
         fractions = group.sum(0) / group.sum().clamp_min(1)
         for key, fraction in zip(SOURCES, fractions.tolist(), strict=True):
           sampler_stats[f"{label}_{key}"] = fraction
+    if milestones is not None:
+      clips, frames, _, _ = alg.data["aux_targets", "indices"].unbind(-1)
+      entries = milestones.count(clips, frames, start_sources)
+      if world_size > 1:
+        dist.all_reduce(entries)
+      if rank == 0:
+        sampler_stats["jump_entries"] = milestones.records(entries)
     if rank == 0:
       reward, dones, pos_sum, pos_count, fails, ends, timeouts = rollout_stats.tolist()
       peak = torch.cuda.max_memory_allocated()
@@ -713,6 +706,7 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
         "teacher_probability": probability,
         "rollout_action_std": rollout_std,
         "initial_learning_rate": initial_lr,
+        "actor_lr_ceiling": alg.actor_lr_max,
         "learning_rate": alg.learning_rate,
         "collect_s": collection,
         "learn_s": learning,

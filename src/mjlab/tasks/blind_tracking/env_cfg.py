@@ -46,10 +46,13 @@ def make_env_cfg(
   jitter: bool | None = None,
   sampler: Literal["uniform", "hard", "event-hard"] = "uniform",
   teacher_geometry: bool = False,
+  t0_preview: str = "none",
 ) -> ManagerBasedRlEnvCfg:
   if task not in TASKS:
     raise ValueError(f"Unknown blind tracking task {task!r}")
   full = task == FULL_TASK
+  if t0_preview != "none" and not (arm == "t0" or teacher_geometry):
+    raise ValueError("Preview geometry is only available to a T0 actor or teacher")
   if sampler == "event-hard" and (not full or play):
     raise ValueError("event-hard requires full training motions")
   noise = not play if noise is None else noise
@@ -75,6 +78,7 @@ def make_env_cfg(
       play=play,
       rsi_jitter=jitter,
       sampler=sampler,
+      preview_offsets=mdp.T0_PREVIEWS[t0_preview],
       resampling_time_range=(1e9, 1e9),
       debug_vis=True,
     )

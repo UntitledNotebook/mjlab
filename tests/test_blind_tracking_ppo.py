@@ -1,5 +1,6 @@
 """Pre-step capture, recurrent ordering, distributed moments, and resume."""
 
+import json
 from copy import deepcopy
 from dataclasses import asdict
 from datetime import timedelta
@@ -39,6 +40,7 @@ from mjlab.tasks.blind_tracking.rl import (
   rank_mean,
   zero_participation,
 )
+from mjlab.tasks.blind_tracking.sources import load_source
 from mjlab.tasks.blind_tracking.staged import (
   BlindDagger,
   EpisodeJitter,
@@ -55,7 +57,13 @@ from mjlab.tasks.blind_tracking.targets import hierarchical_loss
 
 def runner(task, arm="hybrid", steps=4, teacher_geometry=False, **options):
   cfg = make_env_cfg(
-    task, arm, dr=False, noise=False, jitter=False, teacher_geometry=teacher_geometry
+    task,
+    arm,
+    dr=False,
+    noise=False,
+    jitter=False,
+    teacher_geometry=teacher_geometry,
+    t0_preview=options.get("t0_preview", "none"),
   )
   cfg.scene.num_envs = 8
   device = get_test_device()
@@ -75,6 +83,101 @@ def collect(trainer):
       obs, reward, dones, extras = env.step(action)
       alg.process_env_step(obs, reward, dones, extras)
     alg.compute_returns(obs)
+
+
+@pytest.mark.parametrize("mode", ["short-control", "long"])
+@pytest.mark.usefixtures("synthetic_motion")
+def test_preview_exact_graft_and_teacher_round_trip(mode, tmp_path):
+  parent = runner(EXCERPT_TASK, "t0")
+  base = parent.blind_algorithm
+  norm = base.core.geometry_normalizer
+  norm.mean.uniform_(-1, 1)
+  norm.std.uniform_(0.1, 2)
+  saved = base.save()
+  saved.pop("t0_preview")
+  trainer = runner(EXCERPT_TASK, "t0", t0_preview=mode, ppo_kl_limit=0.02)
+  alg = trainer.blind_algorithm
+  alg.load(saved, {"actor": True, "critic": True}, strict=True)
+  core = alg.core
+  assert not alg.adapt_actor_normalizer
+  assert core.preview_projection.weight.shape == (1024, 504)
+  assert core.preview_projection.bias is None
+  raw = torch.randn(8, 93, device=trainer.device)
+  ref = torch.randn(8, 1764, device=trainer.device)
+  stats = slice(756 if mode == "short-control" else 1008, 1260)
+  repeat = 1 if mode == "short-control" else 2
+  expected = (ref[:, 1260:] - norm.mean[stats].repeat(repeat)) / (
+    norm.std[stats].repeat(repeat) + norm.epsilon
+  )
+  torch.testing.assert_close(core.normalized_preview(ref), expected)
+  baseline = base.core.step(raw, base.core.initial(raw), ref[:, :1260])[0]
+  action = core.step(raw, core.initial(raw), ref)[0]
+  assert torch.equal(action, baseline)
+  action.square().sum().backward()
+  grad = core.preview_projection.weight.grad
+  assert grad is not None and all(g.norm() > 0 for g in grad.chunk(2))
+  collect(trainer)
+  assert alg.update()["accepted_kl"] <= 0.02
+  assert torch.equal(core.geometry_normalizer.mean, norm.mean)
+  # Even if the guard rejected the proposal, exercise a nonzero saved preview.
+  nn.init.normal_(core.preview_projection.weight, std=0.001)
+  trainer.save(str(tmp_path / "final.pt"), {"global_transitions": 24})
+  motion_id = {"sha256": "test", "clips": [{"sha256": str(i)} for i in range(9)]}
+  manifest = dict(
+    task=EXCERPT_TASK,
+    arm="t0",
+    motion=motion_id,
+    seed=44,
+    options=asdict(alg.options),
+    cli={"recipe": "ppo"},
+    global_transitions=32,
+  )
+  (tmp_path / "run_manifest.json").write_text(json.dumps(manifest))
+  teacher, source = load_source(
+    str(tmp_path), "t0", EXCERPT_TASK, trainer.device, motion_id
+  )
+  assert source["t0_preview"] == mode
+  assert source["global_transitions"] == 24
+  prediction = core.step(raw, core.initial(raw), ref)[0]
+  assert not torch.equal(baseline, prediction)
+  obs = TensorDict({"actor": raw, "geometry": ref}, batch_size=[8])
+  assert torch.equal(prediction, teacher(obs))
+  parent.env.close()
+  trainer.env.close()
+
+
+@pytest.mark.usefixtures("synthetic_motion")
+def test_continuation_decay_preserves_rollback_on_resume():
+  trainer = runner(
+    EXCERPT_TASK,
+    "t0",
+    actor_lr=1e-5,
+    actor_lr_max=1e-5,
+    actor_lr_end=1e-6,
+    ppo_kl_limit=0.02,
+  )
+  alg = trainer.blind_algorithm
+  alg.completed_updates = 1875
+  alg.start_lr_decay(32)
+  for update in range(16):
+    alg.completed_updates = 1875 + update
+    alg.apply_lr_ceiling()
+    assert alg.learning_rate == pytest.approx(1e-5)
+  alg.completed_updates += 1
+  alg._rollback(alg._actor_snapshot())
+  assert alg.learning_rate == pytest.approx(5e-6)
+  saved = deepcopy(alg.save())
+  alg.lr_decay = None
+  alg.load(saved, None, strict=True)
+  for step in range(17, 33):
+    alg.completed_updates = 1875 + step - 1
+    alg.apply_lr_ceiling()
+    alg._set_learning_rate(1e-5)
+    assert alg.learning_rate <= 5e-6
+    if step == 24:
+      assert alg.learning_rate == pytest.approx(5e-6)
+  assert alg.learning_rate == pytest.approx(1e-6)
+  trainer.env.close()
 
 
 def test_pre_step_clone_survives_terminal_auto_reset(synthetic_motion):  # noqa: F811

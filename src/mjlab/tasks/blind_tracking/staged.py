@@ -270,7 +270,7 @@ class BlindDagger:
     if self.residual != (controller_source is not None):
       raise ValueError("Only reset-residual requires a reset-moe controller source")
     raw = self.labels.new_full((2, 93), 0.1)
-    geometry = raw.new_full((2, 1260), -0.2)
+    geometry = raw.new_full((2, self.label_teacher.core.geometry_width), -0.2)
     sample = TensorDict({"actor": raw, "geometry": geometry}, batch_size=[2])
     label = self.label_teacher(sample)
     self.label_teacher.reset()

@@ -8,7 +8,7 @@ from torch import nn
 from torch.distributed import distributed_c10d as dist
 from torch.nn import functional as F
 
-from .mdp import fourier
+from .mdp import T0_PREVIEWS, fourier
 from .memory import NO_EVICTION, MemoryState, SlowMemory, select_rows
 
 ARMS = (
@@ -345,8 +345,12 @@ class PolicyCore(nn.Module):
     detach_explicit: bool = False,
     graft: str | None = None,
     hierarchy_nonlinear: bool = True,
+    t0_preview: str = "none",
   ):
     super().__init__()
+    if t0_preview != "none" and (arm != "t0" or t0_preview not in T0_PREVIEWS):
+      raise ValueError("Extended preview requires a T0 controller")
+    self.t0_preview = t0_preview
     self.arm = arm
     self.full = full
     self.graft = graft
@@ -373,6 +377,7 @@ class PolicyCore(nn.Module):
     width = 279 if self.has_history else 93
     if arm == "t0":
       self.geometry_normalizer = FrozenRolloutNormalizer(1260)
+      self.geometry_width = 1260 + 252 * len(T0_PREVIEWS[t0_preview])
       width += 1260
     elif arm in ("spec-t1", "explicit", "hybrid"):
       width += 10 + 2 * self.frequencies.numel()
@@ -394,6 +399,9 @@ class PolicyCore(nn.Module):
     else:
       width += 512
     self.trunk = mlp(width, 29)
+    if t0_preview != "none":
+      self.preview_projection = nn.Linear(504, 1024, bias=False)
+      nn.init.zeros_(self.preview_projection.weight)
     if arm in MOE_ARMS:
       self.expert_projection = nn.Linear(256, 512, bias=False)
     if arm in RESET_ARMS:
@@ -532,6 +540,15 @@ class PolicyCore(nn.Module):
     state["calls"] = (calls + 1).clamp_max(STAGED_WARMUP_STEPS)
     return clip.detach(), state["frame"].detach()
 
+  def normalized_preview(self, reference: torch.Tensor) -> torch.Tensor:
+    """Reuse the parent's last two statistics, or +8 twice for longer leads."""
+    stats = self.geometry_normalizer
+    width = 504 if self.t0_preview == "short-control" else 252
+    future = reference[..., 1260:].unflatten(-1, (-1, width))
+    return (
+      (future - stats.mean[-width:]) / (stats.std[-width:] + stats.epsilon)
+    ).flatten(-2)
+
   def action_features(
     self,
     x: torch.Tensor,
@@ -547,7 +564,9 @@ class PolicyCore(nn.Module):
     arm = self.arm
     extra = None
     if arm == "t0":
-      x = torch.cat((x, self.geometry_normalizer(reference)), -1)
+      x = torch.cat((x, self.geometry_normalizer(reference[..., :1260])), -1)
+      if self.t0_preview != "none":
+        extra = self.preview_projection(self.normalized_preview(reference))
     elif arm in MOE_ARMS:
       if arm != "moe-t1":
         assert staged is not None
@@ -592,15 +611,21 @@ class PolicyCore(nn.Module):
     elif arm != "t0":
       x = torch.cat((x, h), -1)
     initial = self.trunk[0](x)
+    if self.t0_preview != "none":
+      # The saved T0 has 512 first-layer units. Extend its preactivation to
+      # 1024 with zeros, then sum the two ELU banks into the inherited layer.
+      # ELU(0) = 0 gives exact parent parity without resizing any saved weights.
+      initial = F.pad(initial, (0, 512))
     if extra is not None:
       initial = initial + extra
     if arm in RESET_ARMS:
       # Keep TorchScript from fusing the addition with ELU after its first
       # CUDA call. Fused ELU rounds differently on identical observations.
       initial = initial.contiguous()
-    latent = self.trunk[5](
-      self.trunk[4](self.trunk[3](self.trunk[2](self.trunk[1](initial))))
-    )
+    activated = self.trunk[1](initial)
+    if self.t0_preview != "none":
+      activated = activated[..., :512] + activated[..., 512:]
+    latent = self.trunk[5](self.trunk[4](self.trunk[3](self.trunk[2](activated))))
     mean = self.trunk[6](latent)
     if arm == "reset-residual":
       # Return the exact frozen base action for rollout replay and the anchor.

@@ -67,6 +67,12 @@ class BlindOptions:
   freeze_actor_normalizer: bool = False
   blind_dagger: bool = False
   blind_aux: bool = False
+  t0_preview: str = "none"
+  actor_lr_end: float | None = None
+
+  def validate_preview(self, checkpoint: dict) -> None:
+    if checkpoint.get("t0_preview", "none") != self.t0_preview:
+      raise ValueError("T0 preview horizons differ between checkpoint and manifest")
 
   def match_checkpoint_hierarchy(self, checkpoint: dict) -> None:
     if self.arm == "staged":
@@ -110,6 +116,7 @@ class BlindActor(nn.Module):
       detach_explicit=options.detach_explicit,
       graft=options.graft,
       hierarchy_nonlinear=options.hierarchy_nonlinear,
+      t0_preview=options.t0_preview,
     )
     self.distribution = GaussianDistribution(29)
     self.state: MemoryState = {}
@@ -357,8 +364,10 @@ class BlindAuxPPO(PPO):
       steps, env.num_envs, 256 if arm == "t0-latent" else 0, device=device
     )
     self.completed_updates = 0
+    self.lr_decay: tuple[int, int, float, float] | None = None
     self.adapt_actor_normalizer = (
       arm != "reset-residual"
+      and options.t0_preview == "none"
       and not options.freeze_actor_normalizer
       and self.ppo_kl_limit is None
     )
@@ -669,6 +678,26 @@ class BlindAuxPPO(PPO):
       nn.utils.clip_grad_norm_(group, self.max_grad_norm)
     optimizer.step()
 
+  def start_lr_decay(self, updates: int) -> None:
+    end = self.options.actor_lr_end
+    if end is None:
+      return
+    if end > self.learning_rate:
+      raise ValueError("Final actor LR exceeds starting LR")
+    self.lr_decay = (self.completed_updates, updates, self.learning_rate, end)
+
+  def apply_lr_ceiling(self) -> None:
+    """Set the upcoming update's ceiling, retaining stricter rollback cuts."""
+    if self.lr_decay is None:
+      return
+    start, updates, initial, end = self.lr_decay
+    half = updates // 2
+    step = self.completed_updates + 1 - start
+    progress = min(1.0, max(0, step - half) / (updates - half))
+    ceiling = end + (initial - end) * (1 + math.cos(math.pi * progress)) / 2
+    self.actor_lr_max = min(self.actor_lr_max, ceiling)
+    self._set_learning_rate(self.learning_rate)
+
   def _set_learning_rate(self, rate: float) -> None:
     rate = min(rate, self.actor_lr_max)
     self.learning_rate = rate
@@ -755,6 +784,8 @@ class BlindAuxPPO(PPO):
       current.copy_(saved)
     self.actor_optimizer.load_state_dict(adam)
     self._set_learning_rate(max(1e-6, adam["param_groups"][0]["lr"] / 2))
+    if self.lr_decay is not None:
+      self.actor_lr_max = self.learning_rate
     self.rollback_count += 1
 
   def _ratio(self, actions, mean, rows):
@@ -1057,8 +1088,10 @@ class BlindAuxPPO(PPO):
   def save(self) -> dict:
     data = super().save()
     data.update(
+      t0_preview=self.core.t0_preview,
       critic_optimizer_state_dict=self.critic_optimizer.state_dict(),
       guard={
+        "lr_decay": self.lr_decay,
         "limit": self.ppo_kl_limit,
         "actor_lr_max": self.actor_lr_max,
         "rollback_count": self.rollback_count,
@@ -1098,6 +1131,20 @@ class BlindAuxPPO(PPO):
 
   def load(self, loaded_dict: dict, load_cfg: dict | None, strict: bool) -> bool:
     restore = load_cfg is None or load_cfg.get("optimizer", False)
+    if (
+      not restore
+      and self.core.t0_preview != "none"
+      and loaded_dict.get("t0_preview", "none") == "none"
+    ):
+      # A continuation may add precisely this one parameter to a legacy T0.
+      # Preserve strict loading for every inherited actor and critic tensor.
+      actor_state = dict(loaded_dict["actor_state_dict"])
+      actor_state["core.preview_projection.weight"] = torch.zeros_like(
+        self.core.preview_projection.weight
+      )
+      loaded_dict = {**loaded_dict, "actor_state_dict": actor_state}
+    else:
+      self.options.validate_preview(loaded_dict)
     self.staged_ppo_started = loaded_dict.get("staged_ppo_started", False)
     if self.core.arm == "staged":
       self._configure_staged_trunk_group(split=self.staged_ppo_started)
@@ -1105,6 +1152,7 @@ class BlindAuxPPO(PPO):
       if "critic_optimizer_state_dict" in loaded_dict:
         critic = loaded_dict["critic_optimizer_state_dict"]
         guard = loaded_dict["guard"]
+        self.lr_decay = guard.get("lr_decay")
         self.ppo_kl_limit = guard["limit"]
         self.actor_lr_max = guard["actor_lr_max"]
         self.rollback_count = guard["rollback_count"]

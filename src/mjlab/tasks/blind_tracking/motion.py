@@ -161,6 +161,7 @@ def local_errors(
 
 @dataclass(kw_only=True)
 class BlindTrackingMotionCfg(FileMotionCommandCfg):
+  preview_offsets: tuple[int, ...] = ()
   full: bool = False
   play: bool = False
   rsi_jitter: bool = True
@@ -188,6 +189,7 @@ class BlindTrackingMotion(CommandTerm):
     self.clip_ids = self.env_ids % 9
     self.time_steps = torch.zeros_like(self.env_ids)
     self.start_frames = torch.zeros_like(self.env_ids)
+    self.start_source = torch.zeros_like(self.env_ids)
     self.episode_uid = torch.zeros_like(self.env_ids)
     self.episode_age = torch.zeros_like(self.env_ids)
     self.just_reset = torch.zeros_like(self.env_ids, dtype=torch.bool)
@@ -204,7 +206,9 @@ class BlindTrackingMotion(CommandTerm):
       self.robot.find_bodies(TRACKED_BODIES, preserve_order=True)[0], device=self.device
     )
     self.num_bodies = len(TRACKED_BODIES)
-    self.actor_offsets = torch.tensor((0, 1, 2, 4, 8), device=self.device)
+    self.actor_offsets = torch.tensor(
+      (0, 1, 2, 4, 8, *cfg.preview_offsets), device=self.device
+    )
     self.critic_offsets = torch.tensor((0, 1, 2, 4, 8, 16, 32), device=self.device)
     self._cached_step = -1
     self._step_errors: dict[str, torch.Tensor] = {}
@@ -303,7 +307,7 @@ class BlindTrackingMotion(CommandTerm):
 
   def _sample_starts(self, clips: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     if self.events is not None:
-      return self.events.sample(clips)
+      return self.events.sample_with_source(clips)
     count = clips.numel()
     legal = self.slice_lengths[clips] - 50
     zero = self._uniform((count,)) < (0.25 if self.cfg.full else 0.0)
@@ -318,7 +322,7 @@ class BlindTrackingMotion(CommandTerm):
       starts = first + (fraction * sizes.gather(1, bins).squeeze(1)).long()
     else:
       starts = (fraction * legal).long()
-    return torch.where(zero, 0, starts), ~zero
+    return torch.where(zero, 0, starts), (~zero).long()
 
   def observe_rsi(self, failed: torch.Tensor) -> None:
     """Update the five-second failure rates only once per eligible episode."""
@@ -341,10 +345,10 @@ class BlindTrackingMotion(CommandTerm):
     if self.cfg.play:
       clips = env_ids % 9
       frames = torch.zeros_like(clips)
-      eligible = torch.zeros_like(forced)
+      source = torch.zeros_like(clips)
     else:
       clips = torch.randint(9, (count,), device=self.device, generator=self.rng)
-      frames, eligible = self._sample_starts(clips)
+      frames, source = self._sample_starts(clips)
     clips = torch.where(forced, self.forced_clips[env_ids], clips)
     frames = torch.where(forced, self.forced_frames[env_ids], frames)
     self.clip_ids[env_ids] = clips
@@ -352,7 +356,8 @@ class BlindTrackingMotion(CommandTerm):
     self.start_frames[env_ids] = frames
     self.episode_uid[env_ids] += 1
     self.episode_age[env_ids] = 0
-    self.rsi_eligible[env_ids] = eligible & ~forced
+    self.start_source[env_ids] = source
+    self.rsi_eligible[env_ids] = (source != 0) & ~forced
     self.just_reset[env_ids] = True
     self._cached_step = -1
 

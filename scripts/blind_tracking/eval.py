@@ -89,7 +89,7 @@ def push_event(env: ManagerBasedRlEnv, env_ids: torch.Tensor | None) -> None:
     robot.write_root_com_velocity_to_sim(velocity)
 
 
-def make_eval_env(args, arm, path, trials: list[Trial], seed: int):
+def make_eval_env(args, arm, path, trials: list[Trial], seed: int, t0_preview="none"):
   condition = trials[0].condition
   noisy = condition in ("F1", "F2", "RSI Noisy+DR+Jitter", "RSI 2s Push")
   jitter = condition in ("F2", "RSI Noisy+DR+Jitter", "RSI 2s Push")
@@ -97,7 +97,14 @@ def make_eval_env(args, arm, path, trials: list[Trial], seed: int):
     draw_key(seed, trial.clip, trial.family, trial.repeat) for trial in trials
   )
   cfg = make_env_cfg(
-    args.task, arm, play=True, noise=False, dr=False, jitter=jitter, motion_file=path
+    args.task,
+    arm,
+    play=True,
+    noise=False,
+    dr=False,
+    jitter=jitter,
+    motion_file=path,
+    t0_preview=t0_preview,
   )
   cfg.auto_reset = False
   cfg.scene.num_envs = len(trials)
@@ -198,7 +205,9 @@ def odom_summary(snapshots):
 
 @torch.no_grad()
 def simulate(args, model, aux, export, path, trials, seed, bayes=None):
-  env, cmd, keys, noisy = make_eval_env(args, model.core.arm, path, trials, seed)
+  env, cmd, keys, noisy = make_eval_env(
+    args, model.core.arm, path, trials, seed, model.core.t0_preview
+  )
   initial, _ = env.reset()
   obs = TensorDict(initial, batch_size=[env.num_envs])
   device = torch.device(env.device)
@@ -470,6 +479,7 @@ def main() -> None:
   validate_motions(source, run["motion"])
   checkpoint = torch.load(args.run / f"{args.checkpoint}.pt", weights_only=True)
   options = BlindOptions(**run["options"])
+  options.validate_preview(checkpoint)
   options.match_checkpoint_hierarchy(checkpoint)
   model = BlindActor(options).cuda().eval()
   model.load_state_dict(checkpoint["actor_state_dict"])
@@ -611,6 +621,7 @@ def main() -> None:
     "arm": core.arm,
     "training_seed": run["seed"],
     "checkpoint": args.checkpoint,
+    "t0_preview": core.t0_preview,
     "suite": args.suite,
     "intervention": args.intervention,
     "quick": args.quick,

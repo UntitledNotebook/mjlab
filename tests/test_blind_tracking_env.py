@@ -16,7 +16,13 @@ from mjlab.rl.vecenv_wrapper import RslRlVecEnvWrapper
 from mjlab.tasks.blind_tracking import mdp
 from mjlab.tasks.blind_tracking import motion as motion_module
 from mjlab.tasks.blind_tracking.env_cfg import EXCERPT_TASK, FULL_TASK, make_env_cfg
-from mjlab.tasks.blind_tracking.events import EventSampler, find_jumps, grounded_frames
+from mjlab.tasks.blind_tracking.events import (
+  EventSampler,
+  Jump,
+  JumpEntries,
+  find_jumps,
+  grounded_frames,
+)
 from mjlab.tasks.blind_tracking.motion import (
   DEFAULT_MOTION_FILE,
   interpolate,
@@ -90,6 +96,52 @@ def test_registration_and_observation_schema(blind_env):
   full = make_env_cfg(FULL_TASK)
   assert full.episode_length_s == 1e9 and "time_out" not in full.terminations
   assert len(full.rewards) == 9
+
+
+@pytest.mark.parametrize("mode,added", [("short-control", [4, 8]), ("long", [16, 24])])
+@pytest.mark.usefixtures("synthetic_motion")
+def test_privileged_preview_only_changes_teacher_geometry(mode, added):
+  cfg = make_env_cfg(
+    EXCERPT_TASK,
+    "moe-t1",
+    dr=False,
+    noise=False,
+    jitter=False,
+    teacher_geometry=True,
+    t0_preview=mode,
+  )
+  cfg.scene.num_envs = 4
+  env = ManagerBasedRlEnv(cfg, device=get_test_device())
+  obs, _ = env.reset()
+  cmd = mdp.motion(env)
+  assert cmd.actor_offsets.tolist() == [0, 1, 2, 4, 8, *added]
+  for name, width in (("actor", 93), ("critic", 3281), ("reference", 3)):
+    tensor = obs[name]
+    assert isinstance(tensor, torch.Tensor) and tensor.shape == (4, width)
+  geometry = obs["geometry"]
+  assert isinstance(geometry, torch.Tensor) and geometry.shape == (4, 1764)
+  cmd.actor_offsets = cmd.actor_offsets[:5]
+  parent = mdp.aligned_future_geometry(env)
+  assert torch.equal(parent, geometry[:, :1260])
+  if mode == "short-control":
+    assert torch.equal(parent[:, -504:], geometry[:, 1260:])
+  env.close()
+  with pytest.raises(ValueError, match="T0"):
+    make_env_cfg(EXCERPT_TASK, "blind", t0_preview=mode)
+
+
+def test_jump_entries_attribute_overlapping_landmarks_by_source():
+  entries = JumpEntries(
+    [Jump(0, 100, True, 100), Jump(0, 135, False, 100)], torch.tensor([500, 500])
+  )
+  counts = entries.count(
+    torch.tensor([0, 0, 0, 0, 1]),
+    torch.tensor([65, 100, 130, 200, 100]),
+    torch.tensor([0, 1, 2, 3, 1]),
+  )
+  assert counts[0].tolist() == torch.eye(4, dtype=torch.long).tolist()
+  assert counts[1, 1, 0] == counts[1].sum() == 1
+  assert entries.records(counts)[-1]["source"] == "uniform"
 
 
 def test_reset_fit_uses_simulator_joint_order_and_limits(blind_env):
@@ -267,10 +319,11 @@ def test_event_sampler_sources_and_resume(synthetic_motion):
   sampler.sources.zero_()
   sampler.record(torch.arange(9), torch.full((9,), 1500), torch.ones(9).bool())
   saved = sampler.state_dict()
-  frames, rsi = sampler.sample(clips)
+  frames, source = sampler.sample_with_source(clips)
   assert ((frames >= 0) & (frames < library.lengths[clips] - 50)).all()
-  assert not frames[~rsi].any()
+  assert not frames[source == 0].any()
   requested, realized = sampler.sources
+  assert torch.equal(source.bincount(), realized.sum(0))
   torch.testing.assert_close(
     requested.sum(0) / len(clips),
     torch.tensor([0.25, 0.375, 0.25, 0.125]),

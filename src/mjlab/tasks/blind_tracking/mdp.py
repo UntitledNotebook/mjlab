@@ -22,6 +22,8 @@ from mjlab.utils.nan_guard import NanGuard
 
 from .motion import BlindTrackingMotion, heading_quat
 
+T0_PREVIEWS = {"none": (), "short-control": (4, 8), "long": (16, 24)}
+
 if TYPE_CHECKING:
   from mjlab.envs import ManagerBasedRlEnv
 
@@ -39,7 +41,11 @@ def aligned_future_geometry(
   env: ManagerBasedRlEnv,
   privileged: bool = False,
 ) -> torch.Tensor:
-  """Heading- and XY-aligned future reference poses in the robot pelvis frame."""
+  """Align every horizon to the same current heading and XY, 252 values per pose.
+
+  Optional T0 horizons extend only actor offsets. The critic keeps velocities
+  and its own seven horizons regardless of the privileged policy configuration.
+  """
   cmd = motion(env)
   offsets = cmd.critic_offsets if privileged else cmd.actor_offsets
   frames, _ = cmd.future(cmd.env_ids, offsets)

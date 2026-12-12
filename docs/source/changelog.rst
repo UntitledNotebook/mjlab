@@ -30,6 +30,10 @@ Added
   bounded recurrent corrections to a frozen ``reset-moe`` controller. The
   evaluator can compare exported actors before and after PPO polish and report
   matched motion and stillness diagnostics.
+- Added a privileged T0 preview for nine-clip tracking. Use ``--t0-preview long``
+  to add poses 16 and 24 frames ahead or ``short-control`` to repeat the 4- and
+  8-frame inputs. Continuations can decay the actor learning rate with
+  ``--actor-lr-end`` and report jump exposure by peak and reset source.
 
 Fixed
 ^^^^^

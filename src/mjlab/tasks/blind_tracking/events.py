@@ -11,6 +11,7 @@ from mjlab.tasks.scaletrack.motion import MotionLibrary
 from mjlab.utils.lab_api.math import matrix_from_quat
 
 SOURCES = ("f0", "uniform", "event", "failure")
+ENTRY_OFFSETS = (-35, 0, 30, 100)
 CAPACITY = 512
 
 
@@ -20,6 +21,43 @@ class Jump:
   peak: int
   high: bool
   chain_start: int
+
+
+class JumpEntries:
+  """Count decisions at each jump landmark, before failure or auto-reset."""
+
+  def __init__(self, events: list[Jump], lengths: torch.Tensor):
+    self.events = events
+    offsets = len(ENTRY_OFFSETS)
+    lookup = torch.zeros(len(lengths), int(lengths.max()), offsets, dtype=torch.long)
+    for i, event in enumerate(events, 1):
+      for j, lag in enumerate(ENTRY_OFFSETS):
+        frame = event.peak + lag
+        if 0 <= frame < lookup.size(1):
+          lookup[event.clip, frame, j] = i
+    self.lookup = lookup.to(lengths.device)
+
+  def count(
+    self, clip: torch.Tensor, frame: torch.Tensor, source: torch.Tensor
+  ) -> torch.Tensor:
+    # Keep coincident landmarks of nearby peaks separate. Only transfer sparse
+    # hits to the histogram, avoiding atomic contention on non-event decisions.
+    ids = self.lookup[clip.flatten(), frame.flatten()]
+    row, lag = ids.nonzero(as_tuple=True)
+    index = ((ids[row, lag] - 1) * len(SOURCES) + source.flatten()[row]) * len(
+      ENTRY_OFFSETS
+    ) + lag
+    counts = ids.new_zeros(len(self.events), len(SOURCES), len(ENTRY_OFFSETS))
+    counts.view(-1).scatter_add_(0, index, torch.ones_like(index))
+    return counts
+
+  def records(self, counts: torch.Tensor) -> list[dict]:
+    return [
+      dict(clip=event.clip, peak=event.peak, source=source, entries=entries)
+      for event, groups in zip(self.events, counts.tolist(), strict=True)
+      for source, entries in zip(SOURCES, groups, strict=True)
+      if any(entries)
+    ]
 
 
 def find_jumps(library: MotionLibrary) -> list[Jump]:
@@ -154,6 +192,13 @@ class EventSampler:
     self.count.add_(total).clamp_max_(CAPACITY)
 
   def sample(self, clips: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    frames, source = self.sample_with_source(clips)
+    return frames, source != 0
+
+  def sample_with_source(
+    self, clips: torch.Tensor
+  ) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return start frames and the realized source ID, including fallbacks."""
     draw, uniform, level, choice, chain, approach, entry, lead = torch.rand(
       (8, clips.numel()), device=clips.device, generator=self.rng
     )
@@ -181,4 +226,4 @@ class EventSampler:
     frame = (uniform * (self.lengths[clips] - 50)).long()
     frame = torch.where(source == 2, static, frame)
     frame = torch.where(source == 3, dynamic, frame)
-    return torch.where(source == 0, 0, frame), source != 0
+    return torch.where(source == 0, 0, frame), source
