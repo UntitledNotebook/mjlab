@@ -7,18 +7,26 @@ import torch
 from tensordict import TensorDict
 
 from mjlab.tasks.blind_tracking.evaluation import (
+  clip_direction,
   counter_uniform,
   draw_key,
   isolated_export_check,
   make_draws,
 )
-from mjlab.tasks.blind_tracking.policy import ARMS, ORACLES, PolicyCore, export_actor
+from mjlab.tasks.blind_tracking.motion import validate_motions
+from mjlab.tasks.blind_tracking.policy import (
+  ARMS,
+  ORACLES,
+  PolicyCore,
+  ResetEstimator,
+  export_actor,
+)
 from mjlab.tasks.blind_tracking.rl import BlindActor, BlindOptions, observation
 
 
 @pytest.mark.parametrize(
   ("arm", "graft"),
-  [(arm, None) for arm in ARMS if arm not in ORACLES]
+  [(arm, None) for arm in ARMS if arm not in (*ORACLES, "reset-moe")]
   + [("staged", graft) for graft in ("dual", "fifo", "selective", "odom")],
 )
 @torch.no_grad()
@@ -73,7 +81,9 @@ def test_memory_export_buffers_do_not_add_checkpoint_keys(mode):
   PolicyCore(f"mem-{mode}", True).load_state_dict(checkpoint, strict=True)
 
 
-@pytest.mark.parametrize("arm", ("blind", "hybrid", "detached", "staged", "mem-odom"))
+@pytest.mark.parametrize(
+  "arm", ("blind", "hybrid", "detached", "staged", "mem-odom", "reset-moe")
+)
 def test_export_metadata_poison_and_causal_invariance(arm, tmp_path):
   torch.manual_seed(68)
   model = BlindActor(BlindOptions(arm, True)).eval()
@@ -122,10 +132,138 @@ def test_export_metadata_poison_and_causal_invariance(arm, tmp_path):
         assert b".npz" not in code
 
 
-def test_standalone_export_executes_in_isolated_process(tmp_path):
+@pytest.mark.parametrize("arm", ("mem-odom", "reset-moe"))
+def test_standalone_export_executes_in_isolated_process(tmp_path, arm):
   path = tmp_path / "actor.pt"
-  export_actor(PolicyCore("mem-odom", True), path)
+  export_actor(PolicyCore(arm, True), path)
   isolated_export_check(path)
+
+
+@pytest.mark.parametrize("full", (False, True))
+@torch.no_grad()
+def test_reset_moe_portable_clock_and_motor_parity(tmp_path, full):
+  torch.manual_seed(677)
+  parent = PolicyCore("moe-t1", full).eval()
+  core = PolicyCore("reset-moe", full).eval()
+  core.load_moe_controller(parent)
+  assert not core.recurrent and not any(p.requires_grad for p in core.parameters())
+  path = tmp_path / "actor.pt"
+  export_actor(core, path)
+  with zipfile.ZipFile(path) as archive:
+    for entry in archive.namelist():
+      if entry.endswith(".py"):
+        code = archive.read(entry)
+        assert b'"cpu"' not in code and b"'cpu'" not in code, entry
+
+  history = torch.randn(16, 4, 93) * 0.1
+  history[..., 64:] = 0  # Zero last actions do not imply an episode boundary.
+  history[0] = 0
+  history[0, :, 2] = -1
+  resets = torch.zeros(16, 4, dtype=torch.bool)
+  resets[0] = resets[11] = True
+  resets[4, 2] = True
+  resets[8, ::2] = True
+  cpu = []
+  for device_name in ("cpu", "cuda") if torch.cuda.is_available() else ("cpu",):
+    device = torch.device(device_name)
+    actor = torch.jit.load(str(path), map_location=device).eval()
+    core.to(device)
+    parent.to(device)
+    state = actor.init_state(4, device)
+    assert set(state) == {"clip", "frame", "history", "seen"}
+    assert state["clip"].dtype == state["frame"].dtype == torch.long
+    eager = core.initial(history[0].to(device))
+    oracle = parent.initial(history[0].to(device))
+    for step, x in enumerate(history.to(device)):
+      done = resets[step].to(device)
+      before = core.reset_state(state, done)
+      for key, value in before.items():
+        assert not value[done].any()
+        assert torch.equal(value[~done], state[key][~done])
+      action, state = actor.step(x, before)
+      eager = core.reset_state(eager, done)
+      expected, _, _, eager, _ = core.step(x, eager, x[:, :0])
+      torch.testing.assert_close(state, eager, rtol=0, atol=0)
+      torch.testing.assert_close(action, expected, rtol=0, atol=1e-6)
+      clip, frame = state["clip"], state["frame"]
+      assert torch.equal(clip[~done], before["clip"][~done])
+      next_frame = (before["frame"] + 1).clamp_max(core.scope_frames - 1)
+      assert torch.equal(frame[~done], next_frame[~done])
+      if done.any():
+        decoded = core.reset_estimator.decode(x[done])
+        assert torch.equal(clip[done], decoded[0])
+        assert torch.equal(frame[done], decoded[1])
+      if step == 0:
+        assert torch.equal(action, action[:1].expand_as(action))
+      ref = torch.stack((clip, frame), 1)
+      oracle = parent.reset_state(oracle, done)
+      motor, _, _, oracle, _ = parent.step(x, oracle, ref)
+      assert torch.equal(motor, expected)
+      if device_name == "cpu":
+        cpu.append((action, state))
+      else:
+        torch.testing.assert_close(action.cpu(), cpu[step][0], rtol=0, atol=1e-6)
+        for key, value in state.items():
+          assert torch.equal(value.cpu(), cpu[step][1][key])
+
+
+@torch.no_grad()
+def test_reset_moe_interventions_preserve_independent_predictions():
+  core = PolicyCore("reset-moe", False)
+  parent = PolicyCore("moe-t1", False)
+  core.load_moe_controller(parent)
+  x = torch.randn(9, 93)
+  x[:] = x[0].clone()
+  ref = torch.stack((torch.arange(9), torch.arange(9) * 50, torch.full((9,), 1499)), 1)
+  initial = core.initial(x)
+  blind, _, _, predicted, _ = core.step(x, initial, ref)
+  altered, _, _, updated, _ = core.step(x, initial, ref.flip(0))
+  assert torch.equal(blind, altered)
+  torch.testing.assert_close(updated, predicted, rtol=0, atol=0)
+  torch.testing.assert_close(blind, blind[:1].expand_as(blind), rtol=0, atol=1e-6)
+  for intervention in ("true-id", "true-phase", "true-both"):
+    actual, _, _, state, _ = core.step(x, initial, ref, intervention)
+    torch.testing.assert_close(state, predicted, rtol=0, atol=0)
+    coords = ref.clone()
+    if intervention == "true-phase":
+      coords[:, 0] = predicted["clip"]
+    if intervention == "true-id":
+      coords[:, 1] = predicted["frame"]
+    expected, _, _, _, _ = parent.step(x, parent.initial(x), coords)
+    assert torch.equal(actual, expected)
+
+
+@torch.no_grad()
+def test_reset_decoder_masks_clip_boundaries_and_clamps_scope():
+  estimator = ResetEstimator(1500)
+  layer = estimator.net[-1]
+  assert isinstance(layer, torch.nn.Linear) and layer.bias is not None
+  layer.weight.zero_()
+  layer.bias.fill_(-100)
+  k = estimator.bins
+  # A high score at the previous clip's last anchor must not affect this mean.
+  layer.bias[k - 1 : k + 2] = torch.tensor([0.9, 1.0, 0.0])
+  clip, frame = estimator.decode(torch.zeros(1, 93))
+  assert (clip.item(), frame.item()) == (1, 4)
+  layer.bias[-1] = 2
+  clip, frame = estimator.decode(torch.zeros(1, 93))
+  assert (clip.item(), frame.item()) == (8, 1499)
+
+
+def test_clip_direction_uses_recording_basename():
+  assert clip_direction("lch_fixed_v5/nishizhen_001_zhenghuibo") == "nishizhen"
+  assert clip_direction("lch_fixed_v5/shunshizhen_001_zhangchenming") == "shunshizhen"
+
+
+def test_motion_validation_checks_ordered_npz_hashes():
+  clips = [{"sha256": str(i)} for i in range(9)]
+  source = {"sha256": "same-yaml", "clips": clips}
+  validate_motions(source, source)
+  for i in range(9):
+    changed = clips.copy()
+    changed[i] = {"sha256": "other"}
+    with pytest.raises(ValueError, match="motion data"):
+      validate_motions(source, {**source, "clips": changed})
 
 
 def test_privileged_comparator_cannot_use_blind_abi(tmp_path):

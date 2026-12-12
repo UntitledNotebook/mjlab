@@ -55,23 +55,49 @@ def heading_quat(quat: torch.Tensor) -> torch.Tensor:
 DEFAULT_MOTION_FILE = "motions/scaletrack/mixed_teacher_v5.yaml"
 
 
-def motion_digests(path: str) -> dict:
-  def digest(filename: Path) -> str:
-    checksum = sha256()
-    with filename.open("rb") as stream:
-      for block in iter(lambda: stream.read(1024 * 1024), b""):
-        checksum.update(block)
-    return checksum.hexdigest()
+def file_sha256(filename: Path) -> str:
+  checksum = sha256()
+  with filename.open("rb") as stream:
+    for block in iter(lambda: stream.read(1024 * 1024), b""):
+      checksum.update(block)
+  return checksum.hexdigest()
 
+
+def motion_digests(path: str) -> dict:
   manifest = Path(path).resolve()
   return {
     "path": str(manifest),
-    "sha256": digest(manifest),
+    "sha256": file_sha256(manifest),
     "clips": [
-      {"name": name, "path": str(clip.resolve()), "sha256": digest(clip)}
+      {"name": name, "path": str(clip.resolve()), "sha256": file_sha256(clip)}
       for name, (clip, _) in _motion_entries(manifest).items()
     ],
   }
+
+
+def validate_motions(source: dict, expected: dict) -> None:
+  """Check both the manifest and the nine ordered clip contents across mounts."""
+  clips = [clip["sha256"] for clip in source["clips"]]
+  if (
+    source["sha256"] != expected["sha256"]
+    or len(clips) != 9
+    or clips != [clip["sha256"] for clip in expected["clips"]]
+  ):
+    raise ValueError("The motion data differ from the training manifest")
+
+
+def motion_slices(
+  library: MotionLibrary, full: bool
+) -> tuple[torch.Tensor, torch.Tensor]:
+  if len(library.names) != 9:
+    raise ValueError("Expected nine clips")
+  if not full and (library.lengths < 2250).any():
+    raise ValueError("Each excerpt source must contain at least 2250 frames")
+  starts = library.starts + (0 if full else 750)
+  lengths = library.lengths if full else torch.full_like(library.lengths, 1500)
+  if (lengths <= 50).any():
+    raise ValueError("Each clip must contain at least 51 frames for legal RSI")
+  return starts, lengths
 
 
 def interpolate(
@@ -149,16 +175,7 @@ class BlindTrackingMotion(CommandTerm):
     super().__init__(cfg, env)
     self.robot: Entity = env.scene["robot"]
     self.library = MotionLibrary(cfg.motion_file, self.device, pool_size_mib=None)
-    if len(self.library.names) != 9:
-      raise ValueError(f"Expected nine clips in {cfg.motion_file}")
-    if not cfg.full and (self.library.lengths < 2250).any():
-      raise ValueError("Each excerpt source must contain at least 2250 frames")
-    self.slice_starts = self.library.starts + (0 if cfg.full else 750)
-    self.slice_lengths = (
-      self.library.lengths if cfg.full else torch.full_like(self.library.lengths, 1500)
-    )
-    if (self.slice_lengths <= 50).any():
-      raise ValueError("Each clip must contain at least 51 frames for legal RSI")
+    self.slice_starts, self.slice_lengths = motion_slices(self.library, cfg.full)
     self.rng = torch.Generator(device=self.device).manual_seed(cfg.seed)
     self.jitter_rng = torch.Generator(device=self.device).manual_seed(cfg.seed + 1)
     self.env_ids = torch.arange(self.num_envs, device=self.device)

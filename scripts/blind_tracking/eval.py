@@ -22,6 +22,7 @@ from mjlab.tasks.blind_tracking.evaluation import (
   SUITE_VERSION,
   Trial,
   apply_noise,
+  clip_direction,
   common_prefix,
   counter_uniform,
   draw_key,
@@ -29,7 +30,7 @@ from mjlab.tasks.blind_tracking.evaluation import (
   keyed_startup_dr,
   make_draws,
 )
-from mjlab.tasks.blind_tracking.motion import motion_digests
+from mjlab.tasks.blind_tracking.motion import motion_digests, validate_motions
 from mjlab.tasks.blind_tracking.odometry import relative_pose, wrap
 from mjlab.tasks.blind_tracking.policy import ORACLES, export_actor
 from mjlab.tasks.blind_tracking.rl import BlindActor, BlindOptions
@@ -119,6 +120,8 @@ def make_eval_env(args, arm, path, trials: list[Trial], seed: int):
 
 def localization(core, aux, hidden, state, last_frame):
   arm = core.arm
+  if arm == "reset-moe":
+    return state["clip"], state["frame"]
   if arm in ("explicit", "hybrid"):
     clip, phase = core.coordinates(hidden)
     return clip.argmax(-1), phase.squeeze(-1) * last_frame
@@ -256,6 +259,8 @@ def simulate(args, model, aux, export, path, trials, seed, bayes=None):
             {
               "step": step,
               "clip": int(clip[row]),
+              "repeat": trials[row].repeat,
+              "start": trials[row].start,
               "predicted": int(predicted_id[row]),
               "error_frames": None if error is None else float(error[row]),
             }
@@ -353,7 +358,7 @@ def summarize(rows, names):
       "clip": clip,
       "name": names[clip],
       "trials": n,
-      "direction": names[clip].split("_")[0],
+      "direction": clip_direction(names[clip]),
       "performer": names[clip].split("_")[-1],
       "mean_progress": sum(row["progress"] for row in group) / n,
       "mean_coverage": sum(row["coverage"] for row in group) / n,
@@ -411,7 +416,11 @@ def timing_summary(records):
         "clip_accuracy": correct / len(values),
         "timing_samples": len(errors),
         "conditional_frame_mae": float(np.mean(errors)) if errors else None,
+        "conditional_frame_median": float(np.median(errors)) if errors else None,
         "conditional_frame_p95": float(np.quantile(errors, 0.95)) if errors else None,
+        "exact_frame_and_correct_id": (
+          errors.count(0) / len(values) if has_timing else None
+        ),
         "within_five_frames_and_correct_id": (
           sum(error <= 5 for error in errors) / len(values) if has_timing else None
         ),
@@ -445,10 +454,7 @@ def main() -> None:
     raise ValueError("Task does not match the checkpoint manifest")
   motion_file = args.motion_file or run["motion"]["path"]
   source = motion_digests(motion_file)
-  if source["sha256"] != run["motion"]["sha256"] or [
-    clip["sha256"] for clip in source["clips"]
-  ] != [clip["sha256"] for clip in run["motion"]["clips"]]:
-    raise ValueError("The motion data differ from the training manifest")
+  validate_motions(source, run["motion"])
   checkpoint = torch.load(args.run / "final.pt", weights_only=True)
   options = BlindOptions(**run["options"])
   options.match_checkpoint_hierarchy(checkpoint)

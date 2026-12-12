@@ -17,6 +17,10 @@ SUITE_VERSION = "blind9-v1"
 SUITE_SEEDS = {"dev": 710221, "fresh": 995231}
 
 
+def clip_direction(name: str) -> str:
+  return Path(name).name.split("_")[0]
+
+
 @dataclass(frozen=True)
 class Trial:
   clip: int

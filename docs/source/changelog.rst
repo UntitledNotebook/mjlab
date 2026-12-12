@@ -19,6 +19,9 @@ Added
   errors during PULSE training.
 - Added nine-clip excerpt and full-recording G1 tracking tasks, with
   proprioception-only policy export and paired evaluation.
+- Added the nine-clip ``reset-moe`` policy. Use ``--arm reset-moe --recipe reset-fit
+  --oracle-run PATH`` to fit a joint-based reset estimator and package it with a
+  frozen MoE-T1 controller from the same task.
 
 Fixed
 ^^^^^
@@ -42,6 +45,7 @@ Fixed
   rollouts, and DAgger uses that frozen controller's actions as residual labels.
 - Fixed CUDA inference for CPU-exported blind tracking memory actors.
   Evaluation can regenerate stale actor exports with ``--reexport-actor``.
+- Fixed direction labels for nine-clip recordings stored in subdirectories.
 
 Version 1.6.0 (August 8, 2026)
 ------------------------------

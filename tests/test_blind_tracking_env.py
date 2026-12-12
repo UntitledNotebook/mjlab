@@ -22,6 +22,7 @@ from mjlab.tasks.blind_tracking.motion import (
   local_errors,
 )
 from mjlab.tasks.blind_tracking.odometry import LegKinematics
+from mjlab.tasks.blind_tracking.reset_fit import joint_defaults
 from mjlab.tasks.registry import list_tasks
 from mjlab.tasks.scaletrack.g1 import JOINT_NAMES, TRACKED_BODIES, robot_cfg
 from mjlab.tasks.scaletrack.motion import MotionLibrary
@@ -88,6 +89,17 @@ def test_registration_and_observation_schema(blind_env):
   full = make_env_cfg(FULL_TASK)
   assert full.episode_length_s == 1e9 and "time_out" not in full.terminations
   assert len(full.rewards) == 9
+
+
+def test_reset_fit_uses_simulator_joint_order_and_limits(blind_env):
+  cmd = mdp.motion(blind_env)
+  default, lo, hi = joint_defaults(torch.device(cmd.device))
+  data = cmd.robot.data
+  assert torch.equal(default, data.default_joint_pos[0, cmd.joint_ids])
+  limits = data.soft_joint_pos_limits[0, cmd.joint_ids]
+  assert torch.equal(torch.stack((lo, hi), 1), limits)
+  observations = make_env_cfg(EXCERPT_TASK, "reset-moe", play=True).observations
+  assert set(observations) == {"actor", "critic"}
 
 
 def test_subset_interpolation_clamps_before_adding_clip_offset(blind_env):

@@ -17,14 +17,23 @@ from torch.utils.tensorboard import SummaryWriter
 
 from mjlab.envs import ManagerBasedRlEnv
 from mjlab.rl.vecenv_wrapper import RslRlVecEnvWrapper
-from mjlab.tasks.blind_tracking.env_cfg import FULL_TASK, TASKS, make_env_cfg
+from mjlab.tasks.blind_tracking.env_cfg import (
+  FULL_TASK,
+  TASKS,
+  make_env_cfg,
+  resolve_motion_file,
+)
+from mjlab.tasks.blind_tracking.evaluation import isolated_export_check
 from mjlab.tasks.blind_tracking.mdp import motion, terminal_cause
 from mjlab.tasks.blind_tracking.motion import (
   DEFAULT_MOTION_FILE,
   BlindTrackingMotionCfg,
+  file_sha256,
   motion_digests,
+  validate_motions,
 )
 from mjlab.tasks.blind_tracking.policy import ARMS, ORACLES, export_actor
+from mjlab.tasks.blind_tracking.reset_fit import fit_reset_estimator
 from mjlab.tasks.blind_tracking.rl import (
   BlindActor,
   BlindOptions,
@@ -40,6 +49,7 @@ from mjlab.tasks.blind_tracking.staged import (
   rollout_action,
   training_phase,
 )
+from mjlab.tasks.blind_tracking.targets import AuxiliaryHeads
 from mjlab.utils.torch import configure_torch_backends
 
 
@@ -47,16 +57,18 @@ def parse_args() -> argparse.Namespace:
   parser = argparse.ArgumentParser(description=__doc__)
   parser.add_argument("task", choices=TASKS)
   parser.add_argument("--arm", choices=ARMS, required=True)
-  parser.add_argument("--seed", type=int, default=42)
-  parser.add_argument("--budget", choices=("smoke", "pilot", "confirm"), required=True)
+  parser.add_argument("--seed", type=int)
+  parser.add_argument("--budget", choices=("smoke", "pilot", "confirm"))
   parser.add_argument("--profile", action="store_true")
   parser.add_argument("--gpus", type=int, choices=(1, 2, 4), default=1)
   parser.add_argument("--motion-file", default=DEFAULT_MOTION_FILE)
   parser.add_argument("--log-root", default="logs/blind_tracking")
   parser.add_argument("--sampler", choices=("uniform", "hard"), default="uniform")
   parser.add_argument("--teacher")
-  parser.add_argument("--oracle")
-  parser.add_argument("--recipe", choices=("ppo", "oracle-dagger"), default="ppo")
+  parser.add_argument("--oracle", "--oracle-run")
+  parser.add_argument(
+    "--recipe", choices=("ppo", "oracle-dagger", "reset-fit"), default="ppo"
+  )
   parser.add_argument("--graft", choices=("dual", "fifo", "selective", "odom"))
   parser.add_argument("--resume")
   parser.add_argument("--future-include-nav", action="store_true")
@@ -75,6 +87,18 @@ def parse_args() -> argparse.Namespace:
   parser.add_argument("--steps", type=int)
   parser.add_argument("--iterations", type=int)
   args = parser.parse_args()
+  fitting = args.recipe == "reset-fit"
+  if args.seed is None:
+    args.seed = 677 if fitting else 42
+  if (args.arm == "reset-moe") != fitting:
+    parser.error("--arm reset-moe and --recipe reset-fit must be used together")
+  if fitting:
+    if not args.oracle:
+      parser.error("reset-fit requires a same-scope MoE-T1 --oracle-run")
+    if args.gpus != 1 or args.resume or int(os.environ.get("WORLD_SIZE", "1")) != 1:
+      parser.error("reset-fit is a single-GPU offline fit from scratch")
+  elif args.budget is None:
+    parser.error("--budget is required for simulator training")
   if args.arm == "staged" and args.graft is None and not (args.teacher and args.oracle):
     parser.error("staged requires both a same-scope --teacher and --oracle")
   if not 0 <= args.staged_trunk_lr_scale <= 1:
@@ -118,15 +142,14 @@ def checkpoint_path(path: str) -> Path:
   return location / "final.pt" if location.is_dir() else location
 
 
-def load_source(path: str, arm: str, task: str, device: str, digest: str) -> BlindActor:
+def load_source(
+  path: str, arm: str, task: str, device: str, fingerprints: dict
+) -> tuple[BlindActor, dict]:
   checkpoint = checkpoint_path(path)
   manifest = json.loads((checkpoint.parent / "run_manifest.json").read_text())
-  if (manifest["task"], manifest["arm"], manifest["motion"]["sha256"]) != (
-    task,
-    arm,
-    digest,
-  ):
-    raise ValueError(f"{checkpoint} is not a same-scope, same-manifest {arm} run")
+  if (manifest["task"], manifest["arm"]) != (task, arm):
+    raise ValueError(f"{checkpoint} is not a same-scope {arm} run")
+  validate_motions(fingerprints, manifest["motion"])
   model = (
     BlindActor(
       BlindOptions(
@@ -141,13 +164,68 @@ def load_source(path: str, arm: str, task: str, device: str, digest: str) -> Bli
     torch.load(checkpoint, map_location=device, weights_only=True)["actor_state_dict"]
   )
   model.requires_grad_(False)
-  return model
+  return model, {
+    "checkpoint": str(checkpoint.resolve()),
+    "sha256": file_sha256(checkpoint),
+    "arm": arm,
+    "seed": manifest["seed"],
+    "recipe": manifest["cli"]["recipe"],
+    "global_transitions": manifest["global_transitions"],
+  }
 
 
 def write_manifest(path: Path, payload: dict) -> None:
   temp = path.with_suffix(".tmp")
   temp.write_text(json.dumps(payload, indent=2) + "\n")
   temp.replace(path)
+
+
+def run_reset_fit(args: argparse.Namespace, log_dir: Path) -> None:
+  configure_torch_backends(allow_tf32=False)
+  device = "cuda:0"
+  fingerprints = motion_digests(resolve_motion_file(args.motion_file))
+  oracle, source = load_source(args.oracle, "moe-t1", args.task, device, fingerprints)
+  options = BlindOptions(args.arm, args.task == FULL_TASK)
+  torch.manual_seed(args.seed)
+  model = BlindActor(options).to(device).eval().requires_grad_(False)
+  core = model.core
+  core.load_moe_controller(oracle.core)
+  aux = AuxiliaryHeads(core.arm, core.seconds, 36, False)
+  fit = fit_reset_estimator(core.reset_estimator, fingerprints["path"], core.full)
+  log_dir.mkdir(parents=True, exist_ok=False)
+  torch.save(
+    {
+      "options": asdict(options),
+      "actor_state_dict": model.state_dict(),
+      "aux_state_dict": aux.state_dict(),
+    },
+    log_dir / "final.pt",
+  )
+  export_actor(core, log_dir / "actor.pt")
+  isolated_export_check(log_dir / "actor.pt")
+  manifest = {
+    "task": args.task,
+    "arm": args.arm,
+    "seed": args.seed,
+    "budget": args.recipe,
+    "git_sha": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+    "motion": fingerprints,
+    "oracle": source,
+    "cli": vars(args),
+    "options": asdict(options),
+    "gpu": torch.cuda.get_device_name(device),
+    "world_size": 1,
+    "deployed_parameters": sum(p.numel() for p in core.parameters()),
+    "training_parameters": sum(p.numel() for p in core.reset_estimator.parameters()),
+    "deployment": True,
+    "isolated_export_passed": True,
+    "global_transitions": 0,
+    "session_transitions": 0,
+    **fit,
+  }
+  write_manifest(log_dir / "run_manifest.json", manifest)
+  print(json.dumps(fit), flush=True)
+  print(f"Finished {log_dir}", flush=True)
 
 
 def run(args: argparse.Namespace, log_dir: Path) -> None:
@@ -214,19 +292,20 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
   alg.action_rng.manual_seed(independent_seed(args.seed, rank, "actions"))
   if fingerprints is None:
     fingerprints = motion_digests(command.motion_file)
-  digest = fingerprints["sha256"]
+  sources = {}
   supervisor = None
   oracle = None
   if has_supervision:
-    teacher = load_source(args.teacher, "t0", args.task, device, digest)
+    teacher, sources["teacher"] = load_source(
+      args.teacher, "t0", args.task, device, fingerprints
+    )
     if args.arm == "t0-latent":
       alg.latent_teacher = teacher
     else:
-      oracle = (
-        load_source(args.oracle, "moe-t1", args.task, device, digest)
-        if staged
-        else None
-      )
+      if staged:
+        oracle, sources["oracle"] = load_source(
+          args.oracle, "moe-t1", args.task, device, fingerprints
+        )
       supervisor = StagedTraining(
         alg,
         teacher,
@@ -256,8 +335,7 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
       "Resume checkpoint already meets the requested total update budget"
     )
   if oracle is not None and training_phase(start - 1, iterations) != TrainingPhase.PPO:
-    for name in ("experts", "expert_projection", "trunk", "normalizer"):
-      getattr(alg.core, name).load_state_dict(getattr(oracle.core, name).state_dict())
+    alg.core.load_moe_controller(oracle.core)
   if world_size > 1:
     alg.broadcast_parameters()
   alg.train_mode()
@@ -269,6 +347,7 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
     "budget": args.budget,
     "git_sha": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
     "motion": fingerprints,
+    **sources,
     "cli": vars(args),
     "options": asdict(options),
     "gpu": torch.cuda.get_device_name(local_rank),
@@ -477,7 +556,9 @@ def main() -> None:
   log_dir = (
     Path(args.log_root).resolve() / f"{args.task}-{args.arm}-s{args.seed}-{stamp}"
   )
-  if args.gpus > 1 and int(os.environ.get("WORLD_SIZE", "1")) == 1:
+  if args.recipe == "reset-fit":
+    run_reset_fit(args, log_dir)
+  elif args.gpus > 1 and int(os.environ.get("WORLD_SIZE", "1")) == 1:
     torchrunx.Launcher(
       hostnames=["localhost"], workers_per_host=args.gpus, backend=None
     ).run(run, args, log_dir)

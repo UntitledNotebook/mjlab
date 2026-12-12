@@ -30,6 +30,7 @@ ARMS = (
   "hier-time",
   "dynamics",
   "moe-t1",
+  "reset-moe",
   "staged",
   "mem-dual",
   "mem-fifo",
@@ -38,7 +39,8 @@ ARMS = (
 )
 ORACLES = ("t0", "spec-t1", "known-clip", "moe-t1")
 DETACHED = ("detached", "t0-latent")
-HISTORY = ("t0", "spec-t1", "explicit", "hybrid", "moe-t1", "staged", *DETACHED)
+MOE_ARMS = ("moe-t1", "reset-moe", "staged")
+HISTORY = ("t0", "spec-t1", "explicit", "hybrid", *MOE_ARMS, *DETACHED)
 STAGED_WARMUP_STEPS = 25
 STAGED_STATE_KEYS = (
   "belief",
@@ -220,6 +222,65 @@ class ClipExperts(nn.Module):
     return output.reshape(phase.shape[:-1] + (256,))
 
 
+class ResetEstimator(nn.Module):
+  """Infer the first clip and frame from joints, then count actor calls."""
+
+  mean: torch.Tensor
+  scale: torch.Tensor
+  bin_offsets: torch.Tensor
+
+  def __init__(self, scope_frames: int):
+    super().__init__()
+    self.scope_frames = scope_frames
+    self.spacing = 16
+    self.bins = scope_frames // self.spacing + 2
+    self.register_buffer("mean", torch.zeros(58))
+    self.register_buffer("scale", torch.ones(58))
+    self.register_buffer(
+      "bin_offsets", torch.tensor([-1, 0, 1], dtype=torch.long), persistent=False
+    )
+    self.net = nn.Sequential(
+      nn.Linear(58, 512),
+      nn.LayerNorm(512),
+      nn.ELU(),
+      nn.Linear(512, 512),
+      nn.LayerNorm(512),
+      nn.ELU(),
+      nn.Linear(512, 512),
+      nn.LayerNorm(512),
+      nn.ELU(),
+      nn.Linear(512, 9 * self.bins),
+    )
+
+  def decode(self, x93: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    x = torch.cat((x93[:, 6:35], 4.0 * x93[:, 35:64]), 1)
+    logits = self.net((x - self.mean) / self.scale)
+    best = logits.argmax(1)
+    clip = best // self.bins
+    bins = (best % self.bins)[:, None] + self.bin_offsets
+    # Gather only the three neighbors, never wrapping into another clip.
+    indices = clip[:, None] * self.bins + bins.clamp(0, self.bins - 1)
+    values = logits.gather(1, indices)
+    values = values.masked_fill((bins < 0) | (bins >= self.bins), -torch.inf)
+    frame = (self.spacing * (values.softmax(1) * bins).sum(1)).round().long()
+    return clip, frame.clamp(0, self.scope_frames - 1)
+
+  def forward(
+    self,
+    raw: torch.Tensor,
+    first: torch.Tensor,
+    clip: torch.Tensor,
+    frame: torch.Tensor,
+  ) -> tuple[torch.Tensor, torch.Tensor]:
+    frame = (frame + 1).clamp(0, self.scope_frames - 1)
+    rows = first.nonzero().flatten()
+    if rows.numel() > 0:
+      new_clip, new_frame = self.decode(raw.index_select(0, rows))
+      clip = clip.index_copy(0, rows, new_clip)
+      frame = frame.index_copy(0, rows, new_frame)
+    return clip, frame
+
+
 class PolicyCore(nn.Module):
   frequencies: torch.Tensor
   projection: torch.Tensor
@@ -243,12 +304,17 @@ class PolicyCore(nn.Module):
     self.scope_frames = 25000 if full else 1500
     self.seconds = self.scope_frames // 50
     self.has_history = arm in HISTORY
-    self.recurrent = arm not in ("t0", "spec-t1", "moe-t1") and not arm.startswith(
-      "mem-"
-    )
+    self.recurrent = arm not in (
+      "t0",
+      "spec-t1",
+      "moe-t1",
+      "reset-moe",
+    ) and not arm.startswith("mem-")
     self.memory_mode = arm.removeprefix("mem-") if arm.startswith("mem-") else graft
     self.normalizer = FrozenRolloutNormalizer(93)
     self.register_buffer("frequencies", 2.0 ** torch.arange(11 if full else 8))
+    if arm == "reset-moe":
+      self.reset_estimator = ResetEstimator(self.scope_frames)
     if self.recurrent:
       self.gru = nn.GRU(93, 512)
     if self.memory_mode is not None:
@@ -272,13 +338,15 @@ class PolicyCore(nn.Module):
       width += 128
     elif arm.startswith("mem-"):
       width = 256
-    elif arm in ("moe-t1", "staged"):
+    elif arm in MOE_ARMS:
       self.experts = ClipExperts(full)
     else:
       width += 512
     self.trunk = mlp(width, 29)
-    if arm in ("moe-t1", "staged"):
+    if arm in MOE_ARMS:
       self.expert_projection = nn.Linear(256, 512, bias=False)
+    if arm == "reset-moe":
+      self.requires_grad_(False)
     if arm in ("explicit", "hybrid"):
       self.coordinates = CoordinateHead()
     if arm in ("hybrid", "staged"):
@@ -295,6 +363,10 @@ class PolicyCore(nn.Module):
       self.graft_projection = nn.Linear(128, 512, bias=False)
       nn.init.zeros_(self.graft_projection.weight)
 
+  def load_moe_controller(self, source: "PolicyCore") -> None:
+    for name in ("experts", "expert_projection", "trunk", "normalizer"):
+      getattr(self, name).load_state_dict(getattr(source, name).state_dict())
+
   def initial(self, x: torch.Tensor) -> MemoryState:
     b = x.shape[0]
     state = {}
@@ -304,6 +376,11 @@ class PolicyCore(nn.Module):
       )
     if self.recurrent:
       state["h"] = x.new_zeros((b, 512))
+    if self.arm == "reset-moe":
+      state.update(
+        clip=x.new_zeros((b,), dtype=torch.long),
+        frame=x.new_zeros((b,), dtype=torch.long),
+      )
     if self.arm == "staged":
       state.update(
         belief=x.new_zeros((b, 9)),
@@ -386,16 +463,17 @@ class PolicyCore(nn.Module):
     extra = None
     if arm == "t0":
       x = torch.cat((x, self.geometry_normalizer(reference)), -1)
-    elif arm in ("moe-t1", "staged"):
-      if arm == "staged":
+    elif arm in MOE_ARMS:
+      if arm != "moe-t1":
         assert staged is not None
         clip, frame = staged
       else:
         clip, frame = reference[..., 0].long(), reference[..., 1]
       clip, frame = self._intervene(clip, frame, reference, intervention, offset)
-      extra = self.expert_projection(
-        self.experts(clip, frame.unsqueeze(-1) / self.scope_frames)
-      )
+      # Match CUDA's FP32 scalar division on every backend. A traced tensor
+      # divisor can round one ULP differently before the high-frequency features.
+      phase = frame.float().unsqueeze(-1) * (1.0 / self.scope_frames)
+      extra = self.expert_projection(self.experts(clip, phase))
       if arm == "staged" and intervention != "zero-residual":
         extra = extra + self.residual(h.detach() if detach_residual else h)
     elif arm in ("spec-t1", "explicit", "hybrid"):
@@ -460,6 +538,10 @@ class PolicyCore(nn.Module):
   ):
     state = dict(state)
     x = self.normalizer(raw)
+    staged = None
+    if self.arm == "reset-moe":
+      staged = self.reset_estimator(raw, ~state["seen"], state["clip"], state["frame"])
+      state["clip"], state["frame"] = staged
     if self.has_history:
       past = select_rows(
         state["seen"], state["history"], raw[:, None].expand(-1, 2, -1)
@@ -483,7 +565,8 @@ class PolicyCore(nn.Module):
         prop, h = fast, slow
       else:
         h = h + self.graft_projection(slow)
-    staged = self._staged_coordinates(h, state) if self.arm == "staged" else None
+    if self.arm == "staged":
+      staged = self._staged_coordinates(h, state)
     return prop, h, staged, state, eviction
 
   def step(
@@ -558,6 +641,11 @@ class _ScriptedExport(nn.Module):
 
 def export_actor(core: PolicyCore, path: Path) -> None:
   actor = BlindDeploymentActor(deepcopy(core).cpu().eval())
+  if core.arm == "reset-moe":
+    # Preserve the empty-reset branch inside the traced motor controller.
+    actor.core.set_submodule(
+      "reset_estimator", torch.jit.script(actor.core.reset_estimator)
+    )
   with torch.no_grad():
     x = torch.zeros(1, 93)
     state = actor.init_state(1, "cpu")
