@@ -44,6 +44,7 @@ INTERVENTIONS = (
   "true-phase",
   "true-both",
   "zero-residual",
+  "zero-graft",
   "recent-only",
   "zero-age",
   "zero-odom",
@@ -140,6 +141,8 @@ def localization(core, aux, hidden, state, last_frame):
     clip, phase = core.coordinates(hidden)
     return clip.argmax(-1), phase.squeeze(-1) * last_frame
   if arm == "staged":
+    if "route_clip" in state:
+      return state["route_clip"], state["frame"]
     logits = state["belief"] + 2 * core.belief_update(hidden).tanh()
     return logits.argmax(-1), state["frame"]
   if arm == "hier-time":
@@ -179,7 +182,7 @@ def odom_summary(snapshots):
     torch.stack(values) for values in zip(*snapshots, strict=True)
   )
   results = {}
-  for sec in (1, 5, 15, 30, 60):
+  for sec in (1, 5, 15, 30, 40, 60):
     lag = 50 * sec
     if lag < len(predicted):
       diff = relative_pose(predicted[:-lag], predicted[lag:]) - relative_pose(
@@ -232,6 +235,7 @@ def simulate(args, model, aux, export, path, trials, seed, bayes=None):
   pos_errors = torch.zeros((env.num_envs, horizon), device=device)
   rot_errors = torch.zeros_like(pos_errors)
   confusions = []
+  graft_samples = []
   snapshots = []
   slot_counts = torch.zeros(9 * 30 * 64, device=device, dtype=torch.long)
   bayes_state = bayes.initial(obs["actor"]) if bayes is not None else None
@@ -258,12 +262,23 @@ def simulate(args, model, aux, export, path, trials, seed, bayes=None):
         intervention=selected,
         offset=args.offset_frames,
         reset_conf=state.get("reset_conf"),
+        slow=state.get("slow_readout"),
       )
     else:
       action, export_state = export.step(x, export_state)
       state = export_state
       hidden = state.get("h", x[:, :0])
     if step in LOCALIZATION_STEPS:
+      graft_delta = None
+      if core.graft:
+        graft_delta = core.motor_graft(state["slow_readout"], core.normalizer(x)).norm(
+          dim=-1
+        )
+        if selected == "zero-graft":
+          graft_delta.zero_()
+        # Blind GRU parents have no discrete route. Report the motor change
+        # on the same live diagnostic decisions for every graft.
+        graft_samples.append(torch.where(alive, graft_delta, torch.nan))
       if bayes_state is not None:
         predicted_id, predicted_frame = bayes_state["clip"], bayes_state["frame"]
       else:
@@ -280,6 +295,9 @@ def simulate(args, model, aux, export, path, trials, seed, bayes=None):
               "repeat": trials[row].repeat,
               "start": trials[row].start,
               "predicted": int(predicted_id[row]),
+              "graft_delta_l2": float(graft_delta[row])
+              if graft_delta is not None
+              else None,
               "error_frames": None if error is None else float(error[row]),
             }
           )
@@ -334,6 +352,9 @@ def simulate(args, model, aux, export, path, trials, seed, bayes=None):
     .tolist()
   )
   odom = odom_summary(snapshots)
+  graft_norms = (
+    torch.stack(graft_samples).nanmean(0).tolist() if graft_samples else None
+  )
   motion_rows = movement.rows() if movement is not None else None
   rows = []
   for index, (trial, score) in enumerate(zip(trials, scores, strict=True)):
@@ -342,6 +363,7 @@ def simulate(args, model, aux, export, path, trials, seed, bayes=None):
       {
         **trial.__dict__,
         **(motion_rows[index] if motion_rows else {}),
+        **({"graft_mean_delta_l2": graft_norms[index]} if graft_norms else {}),
         "outcome": ("", "fail", "end", "horizon")[int(code)],
         "elapsed_steps": int(elapsed),
         "samples": int(count),
@@ -496,7 +518,14 @@ def main() -> None:
     .cuda()
     .eval()
   )
-  aux.load_state_dict(checkpoint["aux_state_dict"])
+  aux_state = checkpoint["aux_state_dict"]
+  if aux.memory and "macro.weight" not in aux_state:
+    # Historical eval checkpoints predate the training-only macro head.
+    aux_state = {
+      **aux_state,
+      **{k: v for k, v in aux.state_dict().items() if k.startswith("macro.")},
+    }
+  aux.load_state_dict(aux_state)
   shift = f"{args.offset_frames:+d}" if args.intervention == "phase-shift" else ""
   tag = "" if args.checkpoint == "final" else f"-{args.checkpoint}"
   out = args.run / (

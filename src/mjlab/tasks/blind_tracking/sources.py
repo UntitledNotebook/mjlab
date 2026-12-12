@@ -40,6 +40,7 @@ def load_source(
   )
   data = torch.load(checkpoint, map_location=device, weights_only=True)
   options.validate_preview(data)
+  options.match_checkpoint_hierarchy(data)
   model = BlindActor(options).to(device).eval()
   model.load_state_dict(data["actor_state_dict"])
   model.requires_grad_(False)

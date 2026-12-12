@@ -121,6 +121,13 @@ class LegKinematics(nn.Module):
     return pos + quat_apply(orient, self.sole.expand_as(pos))
 
 
+def bounded_step(
+  d0: torch.Tensor, flight: torch.Tensor, residual: torch.Tensor
+) -> torch.Tensor:
+  limit = 0.35 * d0.norm(p=2, dim=-1, keepdim=True) + 0.02 * flight
+  return d0 + limit * residual / residual.norm(p=2, dim=-1, keepdim=True).clamp_min(1)
+
+
 class Odometer(nn.Module):
   standing: torch.Tensor
 
@@ -178,9 +185,7 @@ class Odometer(nn.Module):
     )
     d0 = torch.where(seen[:, None], d0, 0.0)
     h = self.gru(torch.cat((x, stance, d0), -1), state["odom_h"])
-    displacement = d0 + (d0.norm(dim=-1, keepdim=True) + 0.01 * flight) * (
-      self.correction(h).tanh()
-    )
+    displacement = bounded_step(d0, flight, self.correction(h).tanh())
     displacement = torch.where(seen[:, None], displacement, 0.0)
     position, yaw = state["odom_pose"][:, :2], state["odom_pose"][:, 2]
     pose = torch.cat(
@@ -287,9 +292,7 @@ def _odometry_increments(
     candidate = (inn + (ir + hr).sigmoid() * hn).tanh()
     hidden = candidate + (iz + hz).sigmoid() * (hidden - candidate)
     residual = F.linear(hidden, correction_weight, correction_bias).tanh()
-    displacement = (
-      d0 + (d0.norm(p=2, dim=-1, keepdim=True) + 0.01 * flight[t]) * residual
-    )
+    displacement = bounded_step(d0, flight[t], residual)
     displacement = torch.where(seen[t, :, None], displacement, 0.0)
     increments.append(displacement)
   return torch.stack(increments)
@@ -305,6 +308,13 @@ def relative_pose(anchor: torch.Tensor, point: torch.Tensor) -> torch.Tensor:
   )
 
 
+def planar_target(physical: torch.Tensor) -> torch.Tensor:
+  """Simulator XY and wrapped heading at the sensor decision time."""
+  w, x, y, z = physical[..., 48:52].unbind(-1)
+  heading = torch.atan2(2 * (x * y + w * z), 1 - 2 * (y.square() + z.square()))
+  return torch.cat((physical[..., 45:47], heading[..., None]), -1)
+
+
 def odometry_loss(
   predicted: torch.Tensor,
   target: torch.Tensor,
@@ -313,18 +323,24 @@ def odometry_loss(
   dones: torch.Tensor,
 ) -> torch.Tensor:
   episode = torch.cat((torch.zeros_like(dones[:1]), dones), 0).long().cumsum(dim=0)
-  losses = []
-  for lag in (1, 25, 100, 192):
+
+  def lag_loss(lag: int):
     estimated = relative_pose(predicted[:-lag], predicted[lag:])
     actual = relative_pose(target[:-lag], target[lag:])
     valid = episode[lag:] == episode[:-lag]
-    delta = estimated - actual
+    delta = estimated[..., :2] - actual[..., :2]
     error = F.smooth_l1_loss(
-      delta[..., :2] / 0.05, torch.zeros_like(delta[..., :2]), reduction="none"
-    ).mean(-1) + (1 - delta[..., 2].cos())
-    losses.append(torch.where(valid, error, 0.0).sum() / valid.sum().clamp_min(1))
-  return (
-    losses[0]
-    + 10 * torch.stack(losses[1:]).mean()
-    + (F.binary_cross_entropy_with_logits(contacts, labels))
-  )
+      delta / 0.05, torch.zeros_like(delta), reduction="none"
+    ).mean(-1)
+    return torch.where(valid, error, 0.0).sum() / valid.sum().clamp_min(1), valid.any()
+
+  # Yaw comes entirely from gravity and gyro integration. Evaluate it separately.
+  loss = lag_loss(1)[0] + F.binary_cross_entropy_with_logits(contacts, labels)
+  lags = (25, 50, 100, 192, 250, 750, 1000, 2000, 3000)
+  terms = [lag_loss(lag) for lag in lags if lag < predicted.shape[0]]
+  if terms:
+    losses, available = zip(*terms, strict=True)
+    loss = loss + 10 * torch.stack(losses).sum() / torch.stack(
+      available
+    ).sum().clamp_min(1)
+  return loss

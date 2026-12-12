@@ -127,6 +127,20 @@ class ReferenceTargets:
         heading[:, :, None].expand(-1, -1, 4, -1), pos[:, :, chosen] - pos[:, :, :1]
       ).flatten(-2)
     else:
+      nav = None
+      if self.width in (5, 40):
+        current_pos, current_quat, _, _ = cmd.sample_bodies(frames, clips)
+        current = heading_quat(current_quat[:, 0])
+        delta_pos = quat_apply_inverse(
+          current[:, None].expand_as(heading), pos[:, :, 0] - current_pos[:, None, 0]
+        )[..., :2]
+        yaw = 2 * (
+          torch.atan2(heading[..., 3], heading[..., 0])
+          - torch.atan2(current[..., 3], current[..., 0])[:, None]
+        )
+        nav = torch.cat((delta_pos, yaw.sin()[..., None], yaw.cos()[..., None]), -1)
+        if self.width == 5:
+          return torch.cat((nav, pos[:, :, 0, 2:3]), -1), valid
       q, _ = cmd.sample_joints(future, clips)
       gravity = q.new_tensor((0, 0, -1)).expand_as(pos[:, :, 0])
       target = torch.cat(
@@ -138,19 +152,8 @@ class ReferenceTargets:
         ),
         -1,
       )
-      if self.width == 40:
-        current_pos, current_quat, _, _ = cmd.sample_bodies(frames, clips)
-        current = heading_quat(current_quat[:, 0])
-        delta_pos = quat_apply_inverse(
-          current[:, None].expand_as(heading), pos[:, :, 0] - current_pos[:, None, 0]
-        )[..., :2]
-        yaw = 2 * (
-          torch.atan2(heading[..., 3], heading[..., 0])
-          - torch.atan2(current[..., 3], current[..., 0])[:, None]
-        )
-        target = torch.cat(
-          (target, delta_pos, yaw.sin()[..., None], yaw.cos()[..., None]), -1
-        )
+      if nav is not None:
+        target = torch.cat((target, nav), -1)
     return target, valid
 
   @torch.no_grad()
@@ -161,6 +164,23 @@ class ReferenceTargets:
     return ((raw - self.mean) / self.std).reshape(*shape, self.width), valid.reshape(
       shape
     )
+
+
+class SlowTargets:
+  def __init__(self, motion: BlindTrackingMotion, width: int):
+    self.kinematics = ReferenceTargets(motion, width, (1, 4, 8, 16))
+    self.navigation = ReferenceTargets(motion, 5, (50, 100))
+
+
+def second_loss(logits: torch.Tensor, frame: torch.Tensor, length: torch.Tensor):
+  """Interpolate adjacent second labels, assigning all tail mass to the last."""
+  second = frame // 50
+  following = (second + 1).minimum((length - 1) // 50)
+  logs = logits.log_softmax(-1)
+  pair = logs.gather(-1, torch.stack((second, following), -1))
+  return -torch.lerp(pair[..., 0], pair[..., 1], (frame % 50) / 50) / math.log(
+    logits.shape[-1]
+  )
 
 
 class AuxiliaryHeads(nn.Module):
@@ -196,6 +216,7 @@ class AuxiliaryHeads(nn.Module):
       self.dynamics_stats = FrozenRolloutNormalizer(64, epsilon=1e-4)
     if memory:
       self.slow = nn.Linear(128, 4 * width + 5)
+      self.macro = nn.Linear(128, 9 + seconds + 10)
     self.physical_stats = FrozenRolloutNormalizer(43, epsilon=1e-4)
 
   def physical_loss(
@@ -224,16 +245,31 @@ class AuxiliaryHeads(nn.Module):
       self.physical_stats.std.clamp_min(1e-4)
     )
 
-  def memory_loss(self, h, physical, target, mask):
-    prediction = self.slow(h)
+  def memory_loss(self, slow_m, physical, indices, targets: SlowTargets):
+    ticks = indices[..., 3] % 5 == 0
+    sample = indices[ticks]
+    clip, frame, length, _ = sample.unbind(-1)
+    physical = physical[ticks]
+    prediction = self.slow(slow_m[ticks])
+    macro = self.macro(slow_m[ticks])
+    target, mask = targets.kinematics.batch(sample)
+    nav, nav_mask = targets.navigation.batch(sample)
     vel = F.smooth_l1_loss(
-      prediction[..., :3], self._physical_reference(physical)[..., :3]
-    )
+      prediction[..., :3], self._physical_reference(physical)[..., :3], reduction="none"
+    ).mean(-1)
     contact = F.binary_cross_entropy_with_logits(
-      prediction[..., 3:5], physical[..., 43:45]
-    )
+      prediction[..., 3:5], physical[..., 43:45], reduction="none"
+    ).mean(-1)
     kinematics = regression(prediction[..., 5:].reshape_as(target), target, mask)
-    return (vel + contact + kinematics) / 3
+    identity = clip_loss(macro[:, :9], clip, reduction="none")
+    timing = second_loss(macro[:, 9:-10], frame, length)
+    navigation = regression(macro[:, -10:].reshape_as(nav), nav, nav_mask)
+    per_tick = (vel + contact) / 2 + identity + timing
+    return (
+      masked_mean(per_tick, torch.ones_like(clip, dtype=torch.bool))
+      + kinematics
+      + navigation
+    ) / 5
 
   def core_loss(
     self,
@@ -284,6 +320,4 @@ class AuxiliaryHeads(nn.Module):
         losses.append((1 - F.cosine_similarity(future, latent, dim=-1)).mean())
       else:
         losses.append(regression(future.reshape_as(target), target, mask))
-    if self.memory and core.graft is None:
-      losses.append(self.memory_loss(h, physical, target, mask))
     return torch.stack(losses).mean() if losses else h.sum() * 0.0

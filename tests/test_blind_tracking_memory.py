@@ -17,12 +17,15 @@ from mjlab.tasks.blind_tracking.memory import NO_EVICTION, SlowMemory
 from mjlab.tasks.blind_tracking.motion import DEFAULT_MOTION_FILE
 from mjlab.tasks.blind_tracking.odometry import (
   Odometer,
+  bounded_step,
   gyro_half_step,
   heading_step,
+  odometry_loss,
   tilt_from_gravity,
   wrap,
 )
 from mjlab.tasks.blind_tracking.policy import PolicyCore
+from mjlab.tasks.blind_tracking.targets import second_loss
 from mjlab.tasks.scaletrack.motion import _motion_entries
 from mjlab.utils.lab_api.math import quat_apply_inverse, quat_from_euler_xyz, quat_mul
 
@@ -39,6 +42,111 @@ def test_slow_phase_carries_across_all_modulo_five_cuts():
   for step in range(1, 12):
     assert torch.equal(outputs[step], outputs[step - 1]) == (step % 5 != 0)
   assert state["slow_age"].tolist() == [12, 12]
+
+
+def test_age_normalized_selection_and_rotating_coverage():
+  scores = torch.full((4, 64), 8.0)
+  scores[:, 19] = 2
+  age = torch.full_like(scores, 300)
+  age[:, 19] = 20
+  valid = torch.ones_like(scores, dtype=torch.bool)
+  valid[1, 45:] = False
+  valid[3, 19] = False
+  time = torch.tensor([300, 301, 460, 480])
+  pure = SlowMemory("selective")
+  assert pure._admit(scores, valid, age, time).tolist() == [20, 45, 20, 255]
+  mixed = SlowMemory("selective", coverage_slots=22)
+  assert mixed._admit(scores, valid, age, time).tolist() == [34, 45, 20, 255]
+  assert (scores[:, 19] == 2).all()
+
+
+def test_later_read_credits_previous_chunk_only_within_episode_and_segment():
+  torch.manual_seed(78)
+  memory = SlowMemory("selective")
+  x = torch.randn(6, 2, 93, requires_grad=True)
+  start = memory.initial(x[0])
+  start["bank"].requires_grad_()
+  start["bank_valid"][:] = True
+  dones = torch.zeros(6, 2, 1, dtype=torch.bool)
+  dones[4, 1] = True
+  # Removing the immediate input gradient isolates the earlier writer.
+  chunks = []
+
+  def detach_last(module, args, out):
+    chunks.append(out)
+    return out.detach() if len(chunks) == 2 else out
+
+  memory.chunk_encoder.register_forward_hook(detach_last)
+  y = memory.replay_sequence(x, dones, start, None, None)
+  y[-1].square().mean().backward()
+  grad = memory.chunk_encoder[0].get_parameter("weight").grad
+  assert grad is not None and grad.isfinite().all() and grad.norm() > 0
+  assert x.grad is not None and x.grad[0, 0].norm() > 0
+  assert x.grad[0, 1].count_nonzero() == 0
+  assert start["bank"].grad is None
+
+
+@torch.no_grad()
+def test_partial_reset_replay_through_full_bank():
+  torch.manual_seed(34)
+  memory = SlowMemory("selective", coverage_slots=22)
+  raw = torch.randn(427, 4, 93)
+  start = state = memory.initial(raw[0])
+  dones = torch.zeros(427, 4, 1, dtype=torch.bool)
+  dones[3, 1] = dones[91, 2] = dones[399, 3] = True
+  expected, slots = [], []
+  for step, x in enumerate(raw):
+    _, y, state, choice = memory(x, x, state)
+    expected.append(y)
+    slots.append(choice)
+    state = {
+      k: v.masked_fill(dones[step].reshape((-1,) + (1,) * (v.ndim - 1)), 0)
+      for k, v in state.items()
+    }
+  actual = memory.replay_sequence(raw, dones, start, torch.stack(slots), None)
+  torch.testing.assert_close(actual, torch.stack(expected), atol=3e-6, rtol=1e-5)
+
+
+def test_multiscale_tags_are_bounded_detached_and_inert_at_init():
+  memory = SlowMemory("odom")
+  pose = torch.zeros(2, 3, requires_grad=True)
+  bank = torch.randn(2, 64, 3) * 375
+  bank[:, 0] = 0
+  tags = memory.pose_tags(pose, bank)
+  assert tags.shape == (2, 64, 20) and not tags.requires_grad
+  assert tags.abs().max() <= 1
+  for layer in memory.layers:
+    assert isinstance(layer.pose_keys, nn.Linear)
+    assert isinstance(layer.pose_values, nn.Linear)
+    assert layer.pose_keys(tags).count_nonzero() == 0
+    assert layer.pose_values(tags).count_nonzero() == 0
+
+
+def test_multilag_displacement_gradients_and_reset_mask():
+  d0 = torch.randn(32, 2)
+  flight = torch.rand(32, 1)
+  correction = bounded_step(d0, flight, torch.ones_like(d0)) - d0
+  torch.testing.assert_close(
+    correction.norm(dim=-1), 0.35 * d0.norm(dim=-1) + 0.02 * flight[:, 0]
+  )
+  steps = torch.zeros(3001, 2, 3, requires_grad=True)
+  target = torch.zeros_like(steps)
+  target[-1, 0, 0] = 1
+  target[1500:, 1, 0] = 50
+  done = torch.zeros(3000, 2, dtype=torch.bool)
+  done[1499, 1] = True
+  labels = torch.zeros_like(target[..., :2])
+  loss = odometry_loss(steps.cumsum(0), target, labels, labels, done)
+  loss.backward()
+  assert steps.grad is not None and steps.grad[1, 0, 0] != 0
+  assert steps.grad[:, 1].count_nonzero() == 0
+
+
+def test_slow_second_interpolation_and_valid_tail():
+  logits = torch.randn(2, 30)
+  got = second_loss(logits, torch.tensor([25, 99]), torch.tensor([1500, 100]))
+  logp = -logits.log_softmax(-1) / np.log(30)
+  torch.testing.assert_close(got, torch.stack((logp[0, :2].mean(), logp[1, 1])))
 
 
 @torch.no_grad()

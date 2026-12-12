@@ -189,8 +189,8 @@ class StagedTraining:
             clip, frame, _, age = observation(alg.data, ("aux_targets", "indices"))[
               :, rows
             ].unbind(-1)
-            correct = h[..., 512:521].argmax(-1) == clip
-            error_frames = (h[..., 521] - frame).abs()
+            correct = h.main_h[..., 512:521].argmax(-1) == clip
+            error_frames = (h.main_h[..., 521] - frame).abs()
             early = age < STAGED_WARMUP_STEPS
             localization += torch.stack(
               (
@@ -225,7 +225,15 @@ class StagedTraining:
     return {"imitation": action, "aux": aux, **alg.last_grad_metrics, **diagnostics}
 
 
-def blind_phase(iteration: int, total: int, residual: bool) -> TrainingPhase:
+def blind_phase(
+  iteration: int, total: int, residual: bool, graft: bool = False
+) -> TrainingPhase:
+  if graft:
+    if iteration < round(total * 32 / 125):
+      return TrainingPhase.CALIBRATION
+    if iteration < round(total * 85 / 125):
+      return TrainingPhase.STUDENT_DAGGER
+    return TrainingPhase.PPO
   if iteration < total // 10:
     return TrainingPhase.CALIBRATION
   if not residual and iteration < total * 4 // 10:
@@ -248,9 +256,11 @@ class BlindDagger:
   ):
     self.alg = alg
     self.residual = alg.core.arm == "reset-residual"
+    self.graft = alg.core.graft is not None
+    self.parent = controller_source
     self.total = total
     self.label_teacher = label_teacher
-    self.behavior_teacher = None if self.residual else label_teacher
+    self.behavior_teacher = None if self.residual or self.graft else label_teacher
     self.labels = torch.empty_like(alg.storage.actions)
     self.assisted = torch.zeros_like(self.labels[..., 0], dtype=torch.bool)
     self.mixing = torch.zeros_like(self.assisted[0])
@@ -267,8 +277,8 @@ class BlindDagger:
       or self.label_teacher.core.full != self.alg.core.full
     ):
       raise ValueError("blind-dagger labels require a same-scope T0 teacher")
-    if self.residual != (controller_source is not None):
-      raise ValueError("Only reset-residual requires a reset-moe controller source")
+    if (self.residual or self.graft) != (controller_source is not None):
+      raise ValueError("A residual or memory graft requires a controller source")
     raw = self.labels.new_full((2, 93), 0.1)
     geometry = raw.new_full((2, self.label_teacher.core.geometry_width), -0.2)
     sample = TensorDict({"actor": raw, "geometry": geometry}, batch_size=[2])
@@ -280,6 +290,9 @@ class BlindDagger:
       raise ValueError("Label teacher failed T0 mean-action parity")
     if controller_source is not None:
       source = controller_source.core
+      if self.graft:
+        self.alg.core.load_graft_parent(source)
+        return
       if source.arm != "reset-moe" or source.full != self.alg.core.full:
         raise ValueError("Expected a frozen reset-moe controller")
       self.alg.core.load_reset_parent(source)
@@ -290,6 +303,27 @@ class BlindDagger:
       if torch.equal(label, moe):
         raise ValueError("MoE controller must not supply blind-dagger labels")
 
+  @torch.no_grad()
+  def check_graft(self) -> float:
+    """Prove exact G1 exit parity on fresh, carried and partially reset rows."""
+    assert self.parent is not None
+    parent = self.parent.core
+    student = self.alg.core
+    samples = observation(self.alg.data, "actor")[:12, :8]
+    a, b = parent.initial(samples[0]), student.initial(samples[0])
+    errors = []
+    for step, x in enumerate(samples):
+      base, _, _, a, _ = parent.step(x, a, x[:, :0])
+      mean, _, _, b, _ = student.step(x, b, x[:, :0])
+      errors.append((mean - base).abs().max())
+      if step == 5:
+        reset = torch.arange(len(x), device=x.device) % 2 == 0
+        a, b = parent.reset_state(a, reset), student.reset_state(b, reset)
+    error = float(torch.stack(errors).max())
+    if error != 0:
+      raise RuntimeError(f"G1 changed the frozen controller by {error}")
+    return error
+
   def probability(self, iteration: int) -> float:
     if self.behavior_teacher is None:
       return 0.0
@@ -299,7 +333,9 @@ class BlindDagger:
     return 0.5 * max(0, end - 1 - iteration) / (end - 1 - start)
 
   def warm_critic(self) -> bool:
-    return self.residual or self.alg.completed_updates >= self.total * 3 // 4
+    return (
+      self.residual or self.graft or self.alg.completed_updates >= self.total * 3 // 4
+    )
 
   @torch.no_grad()
   def collect_action(self, obs: TensorDict, probability: float) -> torch.Tensor:
@@ -356,6 +392,8 @@ class BlindDagger:
   def _calibrate(self) -> None:
     self.label_stats.accumulate(self.labels)
     self.label_stats.commit()
+    if self.graft:
+      self.alg.core.graft_scale.copy_(self.label_stats.std.clamp_min(0.05))
     if self.residual:
       alg = self.alg
       alg.core.residual_scale.copy_(self.label_stats.std.clamp_min(0.05))
@@ -377,10 +415,12 @@ class BlindDagger:
     scale = self.label_stats.std.clamp_min(0.05)
     threshold = float(self.margins.quantile(0.5)) if self.residual else 0.0
     train_actor = not (calibration and self.residual)
+    memory_only = calibration and self.graft
     train_critic = self.warm_critic()
     values, losses = [], []
     gru_norm = 0.0
-    for epoch in range(alg.num_learning_epochs):
+    epochs = 4 if memory_only else alg.num_learning_epochs
+    for epoch in range(epochs):
       for mb, rows in enumerate(alg.blocks()):
         if train_critic:
           value = alg.blind_critic(alg.data[:, rows])
@@ -392,7 +432,11 @@ class BlindDagger:
         mean, hidden = alg.replay(rows)
         error = (mean - self.labels[:, rows]) / scale
         imitation = F.smooth_l1_loss(error, torch.zeros_like(error))
-        if epoch == alg.num_learning_epochs - 1 and mb == alg.num_mini_batches - 1:
+        if (
+          alg.core.memory_mode is None
+          and epoch == epochs - 1
+          and mb == alg.num_mini_batches - 1
+        ):
           gru_norm = float(gradients(imitation, list(alg.core.gru.parameters())).norm())
         anchor = imitation.new_zeros(())
         if self.residual:
@@ -401,12 +445,16 @@ class BlindDagger:
           anchor = (delta.square().mean(-1) * confident).mean()
         aux = imitation.new_zeros(())
         weight = 0.0
-        if alg.aux.arm == "phys-future":
+        if alg.aux.arm == "phys-future" or alg.core.memory_mode is not None:
           aux = alg.auxiliary(rows, hidden)
-          weight = alg.grad_weight(imitation, aux)
-        loss = imitation + 0.1 * anchor + weight * aux
+          if not memory_only:
+            weight = alg.grad_weight(imitation, aux)
+        loss = aux if memory_only else imitation + 0.1 * anchor + weight * aux
         alg._optimizer_step(alg.actor_optimizer, alg.actor_parameters, loss)
         losses.append(torch.stack((imitation, anchor, aux)).detach())
+    diagnostics = {}
+    if alg.odom_optimizer is not None:
+      diagnostics = alg.update_separate()
     alg.commit()
     alg.storage.clear()
     alg.completed_updates += 1
@@ -415,6 +463,7 @@ class BlindDagger:
       "label_scale": float(scale.mean()),
       "gru_imitation_grad": gru_norm,
       "margin_threshold": threshold,
+      **diagnostics,
       **alg.last_grad_metrics,
     }
     if losses:

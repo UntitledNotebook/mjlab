@@ -28,15 +28,25 @@ from mjlab.utils.torch import configure_torch_backends
 @pytest.mark.parametrize(
   ("arm", "graft"),
   [(arm, None) for arm in ARMS if arm not in (*ORACLES, "reset-moe")]
-  + [("staged", graft) for graft in ("dual", "fifo", "selective", "odom")],
+  + [
+    (arm, graft)
+    for arm in ("staged", "reset-moe", "blind", "phys-future")
+    for graft in ("dual", "fifo", "selective", "odom")
+  ],
 )
 @torch.no_grad()
 def test_cpu_export_matches_eager_on_cpu_and_cuda(arm, graft, tmp_path):
   torch.manual_seed(68)
-  core = PolicyCore(arm, True, graft=graft).eval()
+  coverage = 22 if graft in ("selective", "odom") else 0
+  core = PolicyCore(arm, True, graft=graft, memory_coverage_slots=coverage).eval()
   if graft is not None:
     # Exercise the graft's readout in the action path.
     core.graft_projection.weight.normal_(std=0.01)
+  if core.memory_mode == "odom":
+    for layer in core.memory.layers:
+      for projection in (layer.pose_keys, layer.pose_values):
+        assert isinstance(projection, torch.nn.Linear)
+        projection.weight.normal_(std=0.02)
   path = tmp_path / "actor.pt"
   export_actor(core, path)
   with zipfile.ZipFile(path) as archive:
@@ -55,7 +65,19 @@ def test_cpu_export_matches_eager_on_cpu_and_cuda(arm, graft, tmp_path):
     core.to(device)
     state = actor.init_state(4, device)
     eager_state = core.initial(history[0].to(device))
+    if core.memory_mode in ("selective", "odom"):
+      # Exercise periodic and adaptive admission with a populated bank.
+      for initial in (state, eager_state):
+        initial["slow_age"].fill_(400)
+        initial["bank_valid"].fill_(True)
+        initial["bank_ticks"][:] = 79 - torch.arange(64, device=device)
+        initial["bank_scores"][:, 19] = 10
+        initial["bank_pose"][:, 0] = 350
     for step, sensors in enumerate(history.to(device)):
+      if step == 6 and graft:
+        reset = torch.arange(4, device=device) % 2 == 0
+        eager_state = core.reset_state(eager_state, reset)
+        state = core.reset_state(state, reset)
       actual, state = actor.step(sensors, state)
       expected, _, _, eager_state, _ = core.step(sensors, eager_state, sensors[:, :0])
       torch.testing.assert_close(actual, expected, rtol=0, atol=1e-4)
@@ -69,17 +91,38 @@ def test_cpu_export_matches_eager_on_cpu_and_cuda(arm, graft, tmp_path):
 @pytest.mark.parametrize("mode", ("dual", "fifo", "selective", "odom"))
 def test_memory_export_buffers_do_not_add_checkpoint_keys(mode):
   core = PolicyCore(f"mem-{mode}", True)
-  new_constants = {"chunk_min_ages", "bank_indices", "recent_slots"}
+  new_constants = {"chunk_min_ages", "bank_indices", "recent_slots", "spatial_freq"}
   buffer_names = {name.rsplit(".", 1)[-1] for name, _ in core.named_buffers()}
   expected = {"chunk_min_ages"}
   if mode != "dual":
     expected.add("bank_indices")
   if mode in ("selective", "odom"):
     expected.add("recent_slots")
+  if mode == "odom":
+    expected.add("spatial_freq")
   assert buffer_names & new_constants == expected
   checkpoint = core.state_dict()
   assert not new_constants.intersection(name.rsplit(".", 1)[-1] for name in checkpoint)
   PolicyCore(f"mem-{mode}", True).load_state_dict(checkpoint, strict=True)
+
+
+def test_historical_four_channel_odometry_loads_strictly():
+  saved = BlindActor(BlindOptions("mem-odom", True, pose_tag_dim=4)).state_dict()
+  options = BlindOptions("mem-odom", True)
+  options.match_checkpoint_hierarchy({"actor_state_dict": saved})
+  model = BlindActor(options)
+  model.load_state_dict(saved, strict=True)
+  assert model.core.memory.tag_dim == 4
+
+
+def test_graft_only_accepts_complete_matching_parent():
+  graft = PolicyCore("blind", True, graft="selective")
+  with pytest.raises(ValueError, match="matching ungrafted"):
+    graft.load_graft_parent(PolicyCore("blind", False))
+  parent = PolicyCore("blind", True)
+  del parent.normalizer.mean
+  with pytest.raises(RuntimeError, match="normalizer.mean"):
+    graft.load_graft_parent(parent)
 
 
 @pytest.mark.parametrize(

@@ -90,6 +90,9 @@ def parse_args() -> argparse.Namespace:
     default="ppo",
   )
   parser.add_argument("--graft", choices=("dual", "fifo", "selective", "odom"))
+  parser.add_argument("--graft-from", help="Ungrafted controller checkpoint or run")
+  parser.add_argument("--memory-coverage-slots", type=int, default=0)
+  parser.add_argument("--odometer", help="Frozen state from fit_odometer.py")
   parser.add_argument("--resume")
   parser.add_argument("--extra-updates", type=int)
   parser.add_argument("--freeze-actor-normalizer", action="store_true")
@@ -139,12 +142,33 @@ def parse_args() -> argparse.Namespace:
   ):
     parser.error("learning rates and the KL limit must be positive")
   blind = args.recipe == "blind-dagger"
-  if blind and (
-    args.arm not in ("blind", "phys-future", "reset-residual") or not args.teacher
+  memory = args.arm.startswith("mem-")
+  if args.graft_from and (args.resume or not args.graft):
+    parser.error("--graft-from requires --graft and excludes --resume")
+  if args.graft and not (
+    blind
+    and args.arm in ("staged", "reset-moe", "blind", "phys-future")
+    and (args.graft_from or args.resume)
   ):
     parser.error(
-      "blind-dagger needs blind, phys-future or reset-residual and T0 --teacher"
+      "A graft needs blind-dagger, a frozen controller and --graft-from or --resume"
     )
+  mode = args.arm.removeprefix("mem-") if memory else args.graft
+  if args.memory_coverage_slots and (
+    mode not in ("selective", "odom") or not 0 < args.memory_coverage_slots < 44
+  ):
+    parser.error("Use 1–43 coverage slots with selective or odom memory")
+  if args.odometer and (mode != "odom" or args.resume):
+    parser.error("--odometer initializes new odometry runs only")
+  if args.blind_aux and (memory or args.arm in ("reset-moe", "staged")):
+    parser.error("--blind-aux needs a trainable 512D recurrent feature")
+  if args.graft and args.ppo_kl_limit and args.ppo_kl_limit > 0.02:
+    parser.error("Memory grafts require a PPO KL limit of at most 0.02")
+  if blind and (
+    not (memory or args.graft or args.arm in ("blind", "phys-future", "reset-residual"))
+    or not args.teacher
+  ):
+    parser.error("blind-dagger requires a supported student and T0 --teacher")
   if args.arm == "reset-residual" and not (blind and args.parent):
     parser.error("reset-residual requires --recipe blind-dagger and --parent")
   if args.parent and args.arm != "reset-residual":
@@ -156,7 +180,7 @@ def parse_args() -> argparse.Namespace:
   fitting = args.recipe == "reset-fit"
   if args.seed is None:
     args.seed = 677 if fitting else 42
-  if (args.arm == "reset-moe") != fitting:
+  if (args.arm == "reset-moe" and not args.graft) != fitting:
     parser.error("--arm reset-moe and --recipe reset-fit must be used together")
   if fitting:
     if not args.oracle:
@@ -169,8 +193,6 @@ def parse_args() -> argparse.Namespace:
     parser.error("staged requires both a same-scope --teacher and --oracle")
   if not 0 <= args.staged_trunk_lr_scale <= 1:
     parser.error("--staged-trunk-lr-scale must be in [0, 1]")
-  if args.graft and (args.arm != "staged" or not args.resume):
-    parser.error("--graft requires --arm staged and --resume from the 80% checkpoint")
   if args.recipe == "oracle-dagger" and (
     args.arm not in ("spec-t1", "moe-t1") or args.teacher is None
   ):
@@ -207,6 +229,8 @@ def geometry(args: argparse.Namespace) -> tuple[int, int, int, int]:
     )
   envs, steps = standard
   iterations = (625 if full else 2500) * (3 if args.budget == "confirm" else 1)
+  if args.graft:
+    iterations //= 5
   return args.global_envs or envs, args.steps or steps, iterations, args.epochs or 5
 
 
@@ -352,12 +376,26 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
   cfg.seed = seed
   command = cast(BlindTrackingMotionCfg, cfg.commands["motion"])
   command.seed = independent_seed(args.seed, rank, "rsi")
+  fingerprints = motion_digests(command.motion_file)
+  checkpoint = checkpoint_path(args.resume) if args.resume else None
+  prior = (
+    source_manifest(checkpoint, args.arm, args.task, fingerprints)
+    if checkpoint
+    else None
+  )
+  if prior and (
+    prior["options"].get("graft") != args.graft
+    or prior["options"].get("memory_coverage_slots", 0) != args.memory_coverage_slots
+  ):
+    raise ValueError("Strict resume cannot change graft or coverage")
+  memory = args.graft is not None or args.arm.startswith("mem-")
   options = BlindOptions(
     args.arm,
     args.task == FULL_TASK,
     args.future_include_nav,
     args.aux_weight,
-    args.aux_grad_cap or (blind and (args.blind_aux or args.arm == "phys-future")),
+    args.aux_grad_cap
+    or (blind and (args.blind_aux or args.arm == "phys-future" or memory)),
     args.detach_explicit,
     args.graft,
     args.staged_trunk_lr_scale,
@@ -367,14 +405,18 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
     t0_preview=args.t0_preview,
     critic_lr=args.critic_lr,
     ppo_kl_limit=args.ppo_kl_limit,
-    freeze_actor_normalizer=args.freeze_actor_normalizer,
+    freeze_actor_normalizer=args.freeze_actor_normalizer or args.graft is not None,
+    memory_coverage_slots=args.memory_coverage_slots,
+    freeze_odometer=bool(
+      args.odometer or (prior and prior["options"].get("freeze_odometer"))
+    ),
     blind_dagger=blind,
     blind_aux=args.blind_aux,
   )
-  checkpoint = checkpoint_path(args.resume) if args.resume else None
-  if checkpoint is not None and args.arm in ("staged", "hier-time"):
+  origin = checkpoint or (checkpoint_path(args.graft_from) if args.graft_from else None)
+  if origin is not None and args.arm in ("staged", "hier-time"):
     options.match_checkpoint_hierarchy(
-      torch.load(checkpoint, map_location="cpu", weights_only=True, mmap=True)
+      torch.load(origin, map_location="cpu", weights_only=True, mmap=True)
     )
   runner_cfg = make_runner_cfg(options)
   runner_cfg.seed = seed
@@ -384,18 +426,23 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
   runner_cfg.algorithm.num_learning_epochs = epochs
   if rank == 0:
     log_dir.mkdir(parents=True, exist_ok=True)
-    fingerprints = motion_digests(command.motion_file)
-  else:
-    fingerprints = None
 
   env = ManagerBasedRlEnv(cfg, device=device)
   wrapped = RslRlVecEnvWrapper(env)
   runner = BlindTrackingRunner(wrapped, asdict(runner_cfg), str(log_dir), device)
   alg = runner.blind_algorithm
   alg.action_rng.manual_seed(independent_seed(args.seed, rank, "actions"))
-  if fingerprints is None:
-    fingerprints = motion_digests(command.motion_file)
   sources = {}
+  if args.odometer:
+    alg.core.memory.odometer.load_state_dict(
+      torch.load(args.odometer, map_location=device, weights_only=True)
+    )
+    sources["odometer"] = {
+      "checkpoint": args.odometer,
+      "sha256": file_sha256(Path(args.odometer)),
+    }
+  elif prior and "odometer" in prior:
+    sources["odometer"] = prior["odometer"]
   supervisor = None
   oracle = None
   if has_supervision:
@@ -405,7 +452,12 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
     if blind:
       sources["label_teacher"] = sources.pop("teacher")
       controller = None
-      if args.parent:
+      if args.graft:
+        path = prior["controller_source"]["checkpoint"] if prior else args.graft_from
+        controller, sources["controller_source"] = load_source(
+          path, args.arm, args.task, device, fingerprints
+        )
+      elif args.parent:
         controller, sources["controller_source"] = load_source(
           args.parent, "reset-moe", args.task, device, fingerprints
         )
@@ -431,11 +483,13 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
         independent_seed(args.seed, rank, "dagger"),
         args.phase_jitter,
       )
-  start = parent_cost = 0
+  start = 0
+  parent_cost = sources["controller_source"]["global_transitions"] if args.graft else 0
   motion_term = motion(env)
   resume_state = None
   if checkpoint is not None:
-    parent = source_manifest(checkpoint, args.arm, args.task, fingerprints)
+    assert prior is not None
+    parent = prior
     if blind:
       if parent["iterations"] != iterations:
         raise ValueError("Resuming blind-dagger requires its original phase budget")
@@ -444,7 +498,7 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
           raise ValueError(f"Resumed blind-dagger changed {key}")
     load_cfg = (
       None
-      if not (args.graft or args.extra_updates)
+      if not args.extra_updates
       else {
         "actor": True,
         "critic": True,
@@ -453,9 +507,7 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
       }
     )
     info = (
-      runner.load(
-        str(checkpoint), load_cfg=load_cfg, strict=not args.graft, map_location=device
-      )
+      runner.load(str(checkpoint), load_cfg=load_cfg, strict=True, map_location=device)
       or {}
     )
     start = alg.completed_updates
@@ -476,8 +528,6 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
       if len(info["ranks"]) != world_size:
         raise ValueError("Interrupted resume needs the original number of ranks")
       resume_state = info["ranks"][rank]
-    if args.graft and start != iterations * 4 // 5:
-      raise ValueError("The graft must use its parent budget's 80% checkpoint")
   if start >= iterations:
     raise ValueError(
       "Resume checkpoint already meets the requested total update budget"
@@ -565,7 +615,7 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
   torch.cuda.reset_peak_memory_stats()
   for iteration in range(start, iterations):
     if isinstance(supervisor, BlindDagger):
-      phase = blind_phase(iteration, iterations, supervisor.residual)
+      phase = blind_phase(iteration, iterations, supervisor.residual, supervisor.graft)
       probability = supervisor.probability(iteration)
     elif staged:
       phase = training_phase(iteration, iterations)
@@ -586,7 +636,7 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
           alg.begin_staged_ppo()
         supervisor.restart()
         obs, _ = wrapped.reset()
-      if args.arm == "staged":
+      if staged:
         configure_staged_parameters(alg, phase)
       if (
         staged
@@ -666,6 +716,16 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
     else:
       assert supervisor is not None
       scalars = supervisor.update(phase)
+      if (
+        isinstance(supervisor, BlindDagger)
+        and supervisor.graft
+        and phase == TrainingPhase.CALIBRATION
+      ):
+        scalars["g1_parent_max_error"] = supervisor.check_graft()
+    if "bank_valid" in alg.rollout_state:
+      scalars["full_bank_rows_at_start"] = int(
+        alg.rollout_state["bank_valid"].all(-1).sum()
+      )
     torch.cuda.synchronize()
     learning = time.perf_counter() - t1
     sampler_stats: dict = {}
@@ -740,11 +800,15 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
         if isinstance(value, (int, float)):
           writer.add_scalar(key, value, iteration + 1)
     if isinstance(supervisor, BlindDagger):
-      next_phase = blind_phase(iteration + 1, iterations, supervisor.residual)
+      next_phase = blind_phase(
+        iteration + 1, iterations, supervisor.residual, supervisor.graft
+      )
       if phase != next_phase:
         name = (
           "pre_ppo" if next_phase == TrainingPhase.PPO else f"dagger_{iteration + 1}"
         )
+        if supervisor.graft and phase == TrainingPhase.CALIBRATION:
+          name = "g1"
         save(f"{name}.pt", dagger_stage=True)
         if rank == 0:
           write_manifest(manifest_path, manifest)

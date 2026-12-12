@@ -334,6 +334,7 @@ def _gru_cell(
 class PolicyCore(nn.Module):
   frequencies: torch.Tensor
   residual_scale: torch.Tensor
+  graft_scale: torch.Tensor
   projection: torch.Tensor
 
   def __init__(
@@ -346,6 +347,8 @@ class PolicyCore(nn.Module):
     graft: str | None = None,
     hierarchy_nonlinear: bool = True,
     t0_preview: str = "none",
+    memory_coverage_slots: int = 0,
+    pose_tag_dim: int = 20,
   ):
     super().__init__()
     if t0_preview != "none" and (arm != "t0" or t0_preview not in T0_PREVIEWS):
@@ -372,8 +375,6 @@ class PolicyCore(nn.Module):
       self.reset_estimator = ResetEstimator(self.scope_frames)
     elif self.recurrent:
       self.gru = nn.GRU(93, 512)
-    if self.memory_mode is not None:
-      self.memory = SlowMemory(self.memory_mode)
     width = 279 if self.has_history else 93
     if arm == "t0":
       self.geometry_normalizer = FrozenRolloutNormalizer(1260)
@@ -430,8 +431,29 @@ class PolicyCore(nn.Module):
       nn.init.zeros_(self.pace_gate.weight)
       nn.init.constant_(self.pace_gate.bias, -4)
     if graft is not None:
-      self.graft_projection = nn.Linear(128, 512, bias=False)
+      self.requires_grad_(False)
+      self.graft_projection = nn.Linear(128 + 93, 29, bias=False)
       nn.init.zeros_(self.graft_projection.weight)
+      self.register_buffer("graft_scale", torch.ones(29))
+    if self.memory_mode is not None:
+      self.memory = SlowMemory(self.memory_mode, memory_coverage_slots, pose_tag_dim)
+      if graft is not None:
+        self.memory.fast.requires_grad_(False)
+
+  def load_graft_parent(self, source: "PolicyCore") -> None:
+    if (source.arm, source.full, source.graft) != (self.arm, self.full, None):
+      raise ValueError("Graft requires a matching ungrafted controller")
+    # Strictly load every parent tensor, including normalization buffers.
+    inherited = source.state_dict()
+    additions = {
+      key: value
+      for key, value in self.state_dict().items()
+      if key.startswith(("memory.", "graft_projection.")) or key == "graft_scale"
+    }
+    self.load_state_dict({**inherited, **additions}, strict=True)
+
+  def motor_graft(self, slow: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+    return self.graft_scale * self.graft_projection(torch.cat((slow, x), -1)).tanh()
 
   def load_moe_controller(self, source: "PolicyCore") -> None:
     for name in ("experts", "expert_projection", "trunk", "normalizer"):
@@ -484,6 +506,8 @@ class PolicyCore(nn.Module):
       )
     if self.memory_mode is not None:
       state.update(self.memory.initial(x))
+    if self.graft and self.arm == "staged":
+      state["route_clip"] = x.new_zeros((b,), dtype=torch.long)
     if not state:
       state["empty"] = x.new_zeros((b, 0))
     return state
@@ -560,8 +584,10 @@ class PolicyCore(nn.Module):
     offset: int = 0,
     detach_residual: bool = False,
     reset_conf: torch.Tensor | None = None,
+    slow: torch.Tensor | None = None,
   ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     arm = self.arm
+    current = x[..., -93:]
     extra = None
     if arm == "t0":
       x = torch.cat((x, self.geometry_normalizer(reference[..., :1260])), -1)
@@ -627,6 +653,12 @@ class PolicyCore(nn.Module):
       activated = activated[..., :512] + activated[..., 512:]
     latent = self.trunk[5](self.trunk[4](self.trunk[3](self.trunk[2](activated))))
     mean = self.trunk[6](latent)
+    if self.graft is not None:
+      assert slow is not None
+      parent = mean
+      if intervention != "zero-graft":
+        mean = parent + self.motor_graft(slow, current)
+      return mean, parent, h
     if arm == "reset-residual":
       # Return the exact frozen base action for rollout replay and the anchor.
       parent = mean
@@ -698,10 +730,10 @@ class PolicyCore(nn.Module):
       )
       if self.graft is None:
         prop, h = fast, slow
-      else:
-        h = h + self.graft_projection(slow)
     if self.arm == "staged":
       staged = self._staged_coordinates(h, state)
+      if self.graft:
+        state["route_clip"] = staged[0]
     return prop, h, staged, state, eviction
 
   def step(
@@ -721,6 +753,7 @@ class PolicyCore(nn.Module):
       intervention=intervention,
       offset=offset,
       reset_conf=state.get("reset_conf"),
+      slow=state.get("slow_readout"),
     )
     return action, latent, h, state, slot
 
@@ -744,7 +777,12 @@ class BlindDeploymentActor(nn.Module):
   ) -> tuple[torch.Tensor, MemoryState]:
     prop, hidden, staged, state, _ = self.core.observe(x93, state, dense=True)
     action, _, _ = self.core.action_features(
-      prop, hidden, x93[:, :0], staged, reset_conf=state.get("reset_conf")
+      prop,
+      hidden,
+      x93[:, :0],
+      staged,
+      reset_conf=state.get("reset_conf"),
+      slow=state.get("slow_readout"),
     )
     return action, state
 

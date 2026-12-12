@@ -807,6 +807,87 @@ def test_blind_dagger_schedule(residual):
   assert phases.count(TrainingPhase.PPO) == 10
 
 
+def test_graft_phase_boundaries():
+  phases = [blind_phase(i, 125, False, graft=True) for i in range(125)]
+  assert phases.count(TrainingPhase.CALIBRATION) == 32
+  assert phases.count(TrainingPhase.STUDENT_DAGGER) == 53
+  assert phases.count(TrainingPhase.PPO) == 40
+
+
+@pytest.mark.usefixtures("synthetic_motion")
+def test_tick_only_macro_targets_and_independent_horizons():
+  trainer = runner(EXCERPT_TASK, "phys-future", graft="selective", steps=7)
+  alg = trainer.blind_algorithm
+  assert alg.ref_targets is not None and alg.slow_targets is not None
+  assert alg.ref_targets.offsets.tolist() == [1, 2, 4, 8, 16]
+  assert alg.slow_targets.kinematics.offsets.tolist() == [1, 4, 8, 16]
+  assert alg.slow_targets.navigation.offsets.tolist() == [50, 100]
+  ticks = torch.arange(7, device=trainer.device)
+  indices = torch.stack(
+    (ticks % 2, 1493 + ticks, torch.full_like(ticks, 1500), ticks), -1
+  )
+  slow = torch.randn(7, 128, device=trainer.device, requires_grad=True)
+  physical = torch.zeros(7, 52, device=trainer.device)
+  physical[ticks % 5 != 0] = torch.nan
+  loss = alg.aux.memory_loss(slow, physical, indices, alg.slow_targets)
+  loss.backward()
+  assert slow.grad is not None
+  assert torch.equal(slow.grad.norm(dim=-1) > 0, ticks % 5 == 0)
+  assert torch.isfinite(loss)
+  assert (
+    alg.aux.memory_loss(slow[1:4], physical[1:4], indices[1:4], alg.slow_targets) == 0
+  )
+  trainer.env.close()
+
+
+@pytest.mark.usefixtures("synthetic_motion")
+@pytest.mark.parametrize("arm", ("staged", "reset-moe", "mem-selective"))
+def test_memory_dagger_parent_freeze_and_guarded_polish(arm):
+  graft = None if arm.startswith("mem-") else "odom"
+  trainer = runner(
+    EXCERPT_TASK,
+    arm,
+    steps=7,
+    teacher_geometry=True,
+    blind_dagger=True,
+    graft=graft,
+    aux_grad_cap=True,
+    freeze_odometer=bool(graft),
+  )
+  alg, env = trainer.blind_algorithm, trainer.env
+  teacher = BlindActor(BlindOptions("t0")).to(trainer.device).requires_grad_(False)
+  parent = BlindActor(BlindOptions(arm)).to(trainer.device) if graft else None
+  sup = BlindDagger(alg, teacher, 10, 12, parent)
+  encoder = alg.core.memory.chunk_encoder[0].get_parameter("weight")
+  before = encoder.detach().clone()
+  for phase in (TrainingPhase.CALIBRATION, TrainingPhase.STUDENT_DAGGER):
+    sup.restart()
+    obs, _ = env.reset()
+    with torch.no_grad():
+      for _ in range(7):
+        action = sup.collect_action(obs, sup.probability(0))
+        obs, reward, done, extras = env.step(action)
+        alg.process_env_step(obs, reward, done, extras)
+        sup.reset(done)
+      alg.compute_returns(obs)
+    metrics = sup.update(phase)
+    assert metrics["aux"] > 0 and not torch.equal(before, encoder)
+    if graft and phase == TrainingPhase.CALIBRATION:
+      assert sup.check_graft() == 0
+      assert alg.odom_optimizer is None
+  if graft:
+    assert alg.core.graft_projection.weight.count_nonzero() > 0
+  alg.begin_staged_ppo()
+  sup.restart()
+  env.reset()
+  collect(trainer)
+  assert alg.update()["accepted_kl"] <= 0.02
+  if parent:
+    for k, v in parent.core.state_dict().items():
+      assert torch.equal(v, alg.core.state_dict()[k])
+  trainer.env.close()
+
+
 @torch.no_grad()
 def test_episode_mixing_persists_across_cuts(synthetic_motion):  # noqa: F811
   trainer = runner(

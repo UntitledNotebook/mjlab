@@ -6,7 +6,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from itertools import chain
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
 
 import torch
 from rsl_rl.algorithms import PPO
@@ -27,7 +27,7 @@ from mjlab.utils.torch import configure_torch_backends
 from .bayes import BayesEmission
 from .mdp import motion
 from .memory import MemoryState
-from .odometry import odometry_loss
+from .odometry import odometry_loss, planar_target
 from .policy import (
   DETACHED,
   STAGED_STATE_KEYS,
@@ -37,7 +37,12 @@ from .policy import (
   export_actor,
   mlp,
 )
-from .targets import FUTURE_ARMS, AuxiliaryHeads, ReferenceTargets
+from .targets import FUTURE_ARMS, AuxiliaryHeads, ReferenceTargets, SlowTargets
+
+
+class ReplayFeatures(NamedTuple):
+  main_h: torch.Tensor
+  slow_m: torch.Tensor | None
 
 
 def observation(obs: TensorDict, key: str | tuple[str, ...]) -> torch.Tensor:
@@ -69,12 +74,18 @@ class BlindOptions:
   blind_aux: bool = False
   t0_preview: str = "none"
   actor_lr_end: float | None = None
+  memory_coverage_slots: int = 0
+  pose_tag_dim: int = 20
+  freeze_odometer: bool = False
 
   def validate_preview(self, checkpoint: dict) -> None:
     if checkpoint.get("t0_preview", "none") != self.t0_preview:
       raise ValueError("T0 preview horizons differ between checkpoint and manifest")
 
   def match_checkpoint_hierarchy(self, checkpoint: dict) -> None:
+    key = "core.memory.layers.0.pose_keys.weight"
+    if key in checkpoint["actor_state_dict"]:
+      self.pose_tag_dim = checkpoint["actor_state_dict"][key].shape[1]
     if self.arm == "staged":
       self.hierarchy_nonlinear = (
         "core.hierarchy.clip_proj.weight" in checkpoint["actor_state_dict"]
@@ -117,7 +128,11 @@ class BlindActor(nn.Module):
       graft=options.graft,
       hierarchy_nonlinear=options.hierarchy_nonlinear,
       t0_preview=options.t0_preview,
+      memory_coverage_slots=options.memory_coverage_slots,
+      pose_tag_dim=options.pose_tag_dim,
     )
+    if options.freeze_odometer:
+      self.core.memory.odometer.requires_grad_(False)
     self.distribution = GaussianDistribution(29)
     self.state: MemoryState = {}
 
@@ -255,8 +270,12 @@ class BlindAuxPPO(PPO):
   ):
     actor = BlindActor(options).to(device)
     critic = BlindCritic(obs["critic"].shape[-1]).to(device)
+    replay_inputs = obs.exclude("aux_targets")
+    if options.blind_dagger:
+      # T0 consumes geometry live. Only its mean labels enter student replay.
+      replay_inputs = replay_inputs.exclude("geometry")
     storage = RolloutStorage(
-      "rl", env.num_envs, steps, obs.exclude("aux_targets"), [env.num_actions], device
+      "rl", env.num_envs, steps, replay_inputs, [env.num_actions], device
     )
     self.data = cast(TensorDict, storage.observations)
     storage.actions_log_prob = storage.actions_log_prob.double()
@@ -293,9 +312,13 @@ class BlindAuxPPO(PPO):
     self.ref_targets = None
     if arm == "future-pose":
       self.ref_targets = ReferenceTargets(motion(env.unwrapped), 12, (5, 15))
-    elif has_memory or self.aux.arm in FUTURE_ARMS:
-      offsets = (1, 4, 8, 16) if has_memory else (1, 2, 4, 8, 16)
-      self.ref_targets = ReferenceTargets(motion(env.unwrapped), width, offsets)
+    elif self.aux.arm in FUTURE_ARMS:
+      self.ref_targets = ReferenceTargets(
+        motion(env.unwrapped), width, (1, 2, 4, 8, 16)
+      )
+    self.slow_targets = (
+      SlowTargets(motion(env.unwrapped), width) if has_memory else None
+    )
 
     self.estimator_parameters: list[nn.Parameter] = []
     self.odom_parameters: list[nn.Parameter] = []
@@ -307,7 +330,7 @@ class BlindAuxPPO(PPO):
           self.core.estimate_future.parameters(),
         )
       )
-    if self.core.memory_mode == "odom":
+    if self.core.memory_mode == "odom" and not options.freeze_odometer:
       self.odom_parameters = list(self.core.memory.odometer.parameters())
     separate = {id(param) for param in self.estimator_parameters + self.odom_parameters}
     self.actor_parameters = [
@@ -324,7 +347,9 @@ class BlindAuxPPO(PPO):
     self.learning_rate = min(options.actor_lr or self.learning_rate, self.actor_lr_max)
     if options.blind_dagger:
       # CLI actor rates control polish. Imitation starts with its own schedule.
-      self.learning_rate = 1e-4 if arm == "reset-residual" else default_lr
+      self.learning_rate = (
+        1e-4 if arm == "reset-residual" or options.graft else default_lr
+      )
       default_lr = 3e-4
     # RSL's checkpoint API uses self.optimizer for the actor.
     self.actor_optimizer = torch.optim.Adam(
@@ -342,10 +367,11 @@ class BlindAuxPPO(PPO):
     self.odom_optimizer = (
       torch.optim.Adam(self.odom_parameters, lr=1e-3) if self.odom_parameters else None
     )
-    if arm == "reset-residual":
+    if arm == "reset-residual" or options.graft:
       # Cache only outputs of the immutable controller. Recompute the entire
       # trainable branch, including recurrent state, on every replay.
       self.parent_actions = torch.empty_like(storage.actions)
+    if arm == "reset-residual":
       self.reset_conf = storage.actions.new_empty(steps, env.num_envs, 3)
       self.reset_margin = storage.actions.new_empty(steps, env.num_envs)
     self.evictions = torch.full(
@@ -367,6 +393,7 @@ class BlindAuxPPO(PPO):
     self.lr_decay: tuple[int, int, float, float] | None = None
     self.adapt_actor_normalizer = (
       arm != "reset-residual"
+      and not options.graft
       and options.t0_preview == "none"
       and not options.freeze_actor_normalizer
       and self.ppo_kl_limit is None
@@ -399,7 +426,7 @@ class BlindAuxPPO(PPO):
     self, obs: TensorDict, phase_offset: torch.Tensor | None = None
   ) -> torch.Tensor:
     # Simulator observations can alias tensors mutated in auto-reset.
-    saved = obs.clone()
+    saved = (obs.exclude("geometry") if self.options.blind_dagger else obs).clone()
     if phase_offset is not None:
       frame = observation(saved, "reference")[:, 1]
       frame.add_(phase_offset).clamp_(0, self.core.scope_frames - 1)
@@ -424,6 +451,10 @@ class BlindAuxPPO(PPO):
         for rows in self.blocks()
       ]
       mean = torch.cat([step[0] for step in steps])
+      if self.core.graft:
+        self.parent_actions[self.storage.step].copy_(
+          torch.cat([step[1] for step in steps])
+        )
       self.blind_actor.state = {
         name: torch.cat([step[3][name] for step in steps]) for name in live_state
       }
@@ -432,6 +463,8 @@ class BlindAuxPPO(PPO):
       mean, base, _, self.blind_actor.state, slot = self.core.step(
         x, live_state, reference
       )
+      if self.core.graft:
+        self.parent_actions[self.storage.step].copy_(base)
       if self.core.arm == "reset-residual":
         step = self.storage.step
         self.parent_actions[step].copy_(base)
@@ -530,6 +563,7 @@ class BlindAuxPPO(PPO):
       None if live_evictions else self.evictions[:, rows],
       odom_poses=None if self.odom_poses is None else self.odom_poses[:, rows],
       detach_residual=detach_residual,
+      graft_parent=self.parent_actions[:, rows] if self.core.graft else None,
       frozen_parent=(
         (self.parent_actions[:, rows], self.reset_conf[:, rows])
         if self.core.arm == "reset-residual"
@@ -547,16 +581,17 @@ class BlindAuxPPO(PPO):
     odom_poses: torch.Tensor | None = None,
     detach_residual: bool = False,
     frozen_parent: tuple[torch.Tensor, torch.Tensor] | None = None,
+    graft_parent: torch.Tensor | None = None,
   ):
     core = self.core
     raw = observation(obs, "actor")
     ref = self.blind_actor.reference(obs)
     normalized = core.normalizer(raw)
     prop = normalized
-    if core.has_history:
+    if core.has_history and graft_parent is None:
       prop = core.normalizer(rectangular_history(raw, dones, state)).flatten(-2)
     h = raw[..., :0]
-    if core.recurrent:
+    if core.recurrent and (graft_parent is None or self.aux.arm == "phys-future"):
       gru_input = core.estimator_normalizer(raw) if core.arm in DETACHED else normalized
       if core.arm == "reset-residual":
         hidden = state["h"]
@@ -578,7 +613,7 @@ class BlindAuxPPO(PPO):
         h = padded_gru(core.gru, gru_input, dones, state["h"])
     if frozen_parent is not None:
       parent, conf = frozen_parent
-      return parent + core.motor_residual(h, prop, conf), h
+      return parent + core.motor_residual(h, prop, conf), ReplayFeatures(h, None)
     slow = None
     if core.memory_mode is not None:
       if core.graft is None:
@@ -586,7 +621,12 @@ class BlindAuxPPO(PPO):
       slow = core.memory.replay_sequence(
         normalized, dones, state, evictions, odom_poses
       )
-      h = slow if core.graft is None else h + core.graft_projection(slow)
+      if graft_parent is not None:
+        return graft_parent + core.motor_graft(slow, normalized), ReplayFeatures(
+          h, slow
+        )
+      if core.graft is None:
+        h = slow
 
     staged = None
     beliefs, pace = [], []
@@ -602,18 +642,16 @@ class BlindAuxPPO(PPO):
         state = core.reset_state(state, dones[step])
       staged = torch.stack(clips), torch.stack(frames)
     mean, _, features = core.action_features(
-      prop, h, ref, staged, detach_residual=detach_residual
+      prop, h, ref, staged, detach_residual=detach_residual, slow=slow
     )
     if staged is not None:
       features = torch.cat(
         (features, torch.stack(beliefs), torch.stack(pace)[..., None]), -1
       )
-    if core.graft is not None:
-      assert slow is not None
-      features = torch.cat((features, slow), -1)
-    return mean, features
+    return mean, ReplayFeatures(features, slow)
 
-  def auxiliary(self, rows: slice, h: torch.Tensor):
+  def auxiliary(self, rows: slice, features: ReplayFeatures):
+    h, slow = features
     obs = cast(TensorDict, self.data[:, rows])
     assert self.last_obs is not None
     indices = observation(obs, ("aux_targets", "indices"))
@@ -628,6 +666,12 @@ class BlindAuxPPO(PPO):
       0,
     )
     physical = observation(obs, ("aux_targets", "physical"))
+    memory_loss = h.new_zeros(())
+    if slow is not None:
+      assert self.slow_targets is not None
+      memory_loss = self.aux.memory_loss(slow, physical, indices, self.slow_targets)
+      if self.aux.arm != "phys-future":
+        return memory_loss
     shared = h[..., :512] if self.core.arm == "staged" else h
     loss = self.aux.core_loss(
       self.core,
@@ -656,9 +700,7 @@ class BlindAuxPPO(PPO):
         (belief * weights).sum() / weights.sum()
         + (pace * valid).sum() / valid.sum().clamp_min(1)
       )
-      if self.core.graft is not None:
-        loss = loss + self.aux.memory_loss(h[..., 522:], physical, target, mask)
-    return loss
+    return loss + memory_loss
 
   def _optimizer_step(self, optimizer, parameters, loss, *other_groups):
     groups = (parameters, *other_groups)
@@ -733,7 +775,7 @@ class BlindAuxPPO(PPO):
     """Reset the action distribution and Adam moments for on-policy fine-tuning."""
     self.blind_actor.distribution.std_param.fill_(0.20)
     self.actor_optimizer.state.clear()
-    if self.core.arm == "staged":
+    if self.core.arm == "staged" and not self.core.graft:
       self._configure_staged_trunk_group(split=True)
     scratch = self.core.arm in ("blind", "phys-future")
     self.staged_ppo_started = True
@@ -1063,10 +1105,7 @@ class BlindAuxPPO(PPO):
       ),
       0,
     )
-    quat = physical[..., 48:52]
-    w, x, y, z = quat.unbind(-1)
-    heading = torch.atan2(2 * (x * y + w * z), 1 - 2 * (y.square() + z.square()))
-    target = torch.cat((physical[..., 45:47], heading[..., None]), -1)
+    target = planar_target(physical)
     dones = self.storage.dones[:, rows, 0].bool()
     state = {
       name: value[rows]
@@ -1150,7 +1189,7 @@ class BlindAuxPPO(PPO):
     else:
       self.options.validate_preview(loaded_dict)
     self.staged_ppo_started = loaded_dict.get("staged_ppo_started", False)
-    if self.core.arm == "staged":
+    if self.core.arm == "staged" and not self.core.graft:
       self._configure_staged_trunk_group(split=self.staged_ppo_started)
     if restore:
       if "critic_optimizer_state_dict" in loaded_dict:
@@ -1170,7 +1209,7 @@ class BlindAuxPPO(PPO):
         loaded_dict = {**loaded_dict, "optimizer_state_dict": actor}
       self.critic_optimizer.load_state_dict(critic)
     result = super().load(loaded_dict, load_cfg, strict)
-    if self.staged_ppo_started and self.core.arm == "staged":
+    if self.staged_ppo_started and self.core.arm == "staged" and not self.core.graft:
       self.ppo_kl_limit = self.ppo_kl_limit or 0.02
       self.adapt_actor_normalizer = False
       self.actor_optimizer.param_groups[1]["lr_scale"] = (

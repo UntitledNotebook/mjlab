@@ -12,6 +12,7 @@ from .odometry import Odometer, relative_pose
 
 MemoryState = dict[str, torch.Tensor]
 NO_EVICTION = 255
+SCORE_DECAY = 2 ** (-1 / 250)
 
 
 def select_rows(mask: torch.Tensor, new: torch.Tensor, old: torch.Tensor):
@@ -23,7 +24,7 @@ class MemoryLayer(nn.Module):
   relative_freq: torch.Tensor
   recent_slots: torch.Tensor
 
-  def __init__(self, selective: bool, odometry: bool):
+  def __init__(self, selective: bool, odometry: bool, tag_dim: int):
     super().__init__()
     self.selective = selective
     self.odometry = odometry
@@ -38,8 +39,8 @@ class MemoryLayer(nn.Module):
       self.age_weight = nn.Parameter(torch.zeros(4))
       self.register_buffer("recent_slots", torch.arange(64) < 20, persistent=False)
     if odometry:
-      self.pose_keys = nn.Linear(4, 128, bias=False)
-      self.pose_values = nn.Linear(4, 128, bias=False)
+      self.pose_keys = nn.Linear(tag_dim, 128, bias=False)
+      self.pose_values = nn.Linear(tag_dim, 128, bias=False)
       nn.init.zeros_(self.pose_keys.weight)
       nn.init.zeros_(self.pose_values.weight)
     self.register_buffer("relative_freq", 10000 ** (-torch.arange(64) / 64))
@@ -91,11 +92,16 @@ class MemoryLayer(nn.Module):
 class SlowMemory(nn.Module):
   chunk_min_ages: torch.Tensor
   bank_indices: torch.Tensor
+  spatial_freq: torch.Tensor
 
-  def __init__(self, mode: str):
+  def __init__(self, mode: str, coverage_slots: int = 0, tag_dim: int = 20):
     super().__init__()
     self.mode = mode
     self.selective = mode in ("selective", "odom")
+    if coverage_slots and (not self.selective or not 0 < coverage_slots < 44):
+      raise ValueError("Coverage requires 1–43 selective or odometry slots")
+    self.coverage_slots = coverage_slots
+    self.tag_dim = tag_dim
     self.chunk_encoder = nn.Sequential(nn.Linear(470, 128), nn.ELU())
     self.fast = nn.Sequential(nn.Linear(93, 128), nn.ELU())
     # Runtime constants follow the module device without adding checkpoint keys.
@@ -106,10 +112,38 @@ class SlowMemory(nn.Module):
     else:
       self.register_buffer("bank_indices", torch.arange(64), persistent=False)
       self.layers = nn.ModuleList(
-        [MemoryLayer(self.selective, mode == "odom") for _ in range(2)]
+        [MemoryLayer(self.selective, mode == "odom", tag_dim) for _ in range(2)]
       )
     if mode == "odom":
       self.odometer = Odometer()
+      self.register_buffer(
+        "spatial_freq",
+        2 * math.pi / torch.tensor([1.0, 4.0, 16.0, 64.0]),
+        persistent=False,
+      )
+
+  def pose_tags(self, pose: torch.Tensor, bank_pose: torch.Tensor) -> torch.Tensor:
+    relative = relative_pose(pose.detach()[:, None], bank_pose.detach())
+    xy, yaw = relative[..., :2], relative[..., 2:]
+    if self.tag_dim == 4:  # Historical four-channel checkpoints.
+      return torch.cat((xy, yaw.sin(), yaw.cos()), -1)
+    radius = xy.norm(dim=-1, keepdim=True)
+    bearing = xy / radius.clamp_min(1e-6) * torch.log1p(radius / 2).tanh()
+    phase = (xy.unsqueeze(-1) * self.spatial_freq).flatten(-2)
+    return torch.cat((bearing, yaw.sin(), yaw.cos(), phase.sin(), phase.cos()), -1)
+
+  def _admit(self, scores, valid, slots_age, time):
+    # Score updates include this read. Normalize only the comparison, so raw
+    # attention mass follows a promoted token without changing its decay.
+    mass = -torch.expm1(slots_age.clamp_min(1).float() * math.log(SCORE_DECAY))
+    quality = (scores * (1 - SCORE_DECAY) / mass).masked_fill(~valid, -1.0)
+    start = 20 + self.coverage_slots
+    worst, index = quality[:, start:].min(dim=1)
+    slot = torch.where(quality[:, 19] > worst, start + index, NO_EVICTION)
+    if self.coverage_slots:
+      periodic = 20 + (time // 20 - 1) % self.coverage_slots
+      slot = torch.where(time % 20 == 0, periodic, slot)
+    return torch.where(valid[:, 19], slot, NO_EVICTION).to(torch.uint8)
 
   def initial(self, x: torch.Tensor) -> MemoryState:
     b = x.shape[0]
@@ -154,10 +188,7 @@ class SlowMemory(nn.Module):
     pose = (
       state["odom_pose"] if self.mode == "odom" else bank.new_zeros((x.shape[0], 3))
     )
-    relative = relative_pose(pose[:, None], state["bank_pose"])
-    tags = torch.cat(
-      (relative[..., :2], relative[..., 2:3].sin(), relative[..., 2:3].cos()), -1
-    ).detach()
+    tags = self.pose_tags(pose, state["bank_pose"]) if self.mode == "odom" else pose
     token = [x]
     x, attention = self._attend(
       0, x, bank[:, :, 0], valid, slots_age, tags, intervention
@@ -165,21 +196,18 @@ class SlowMemory(nn.Module):
     token.append(x)
     x, _ = self._attend(1, x, bank[:, :, 1], valid, slots_age, tags, intervention)
 
-    scores = (state["bank_scores"] * (2 ** (-1 / 250)) + attention.detach()) * valid
+    scores = (state["bank_scores"].detach() * SCORE_DECAY + attention.detach()) * valid
     recent = 20 if self.selective else 64
     slot = no_eviction
     if self.selective:
       if replay is None:
-        old = scores[:, recent:].masked_fill(~valid[:, recent:], -1.0)
-        worst_score, weakest = old.min(dim=1)
-        take = valid[:, recent - 1] & (scores[:, recent - 1] > worst_score)
-        slot = torch.where(take, (weakest + recent).to(torch.uint8), no_eviction)
+        slot = self._admit(scores, valid, slots_age, time)
       else:
         slot = replay
     replace = slot.long()[:, None] == self.bank_indices
     new = {"slow_readout": x}
     entries = {
-      "bank": (bank, torch.stack(token, dim=1).detach()),
+      "bank": (bank, torch.stack(token, dim=1)),
       "bank_valid": (valid, torch.ones_like(age, dtype=torch.bool)),
       "bank_ticks": (state["bank_ticks"], time),
       "bank_scores": (scores, torch.zeros_like(time, dtype=x.dtype)),
@@ -222,6 +250,7 @@ class SlowMemory(nn.Module):
     state: MemoryState,
     evictions: torch.Tensor | None,
     odom_poses: torch.Tensor | None,
+    intervention: str = "none",
   ) -> torch.Tensor:
     """Batch successive slow ticks across independent environment rows."""
     steps, batch = x.shape[:2]
@@ -236,10 +265,12 @@ class SlowMemory(nn.Module):
     ordinal = ticks.cumsum(0) - 1
     t, env = ticks.nonzero(as_tuple=True)
     wave = ordinal[t, env]
-    order = wave.argsort(stable=True)
+    # Every row participates once in each complete wave. Keep environment
+    # order there so index_copy backward need not retain a second whole bank.
+    order = (wave * batch + env).argsort()
     t, env = t[order], env[order]
     sizes = wave.bincount().tolist()
-    chunks = torch.cat((state["slow_chunk"][:, 1:].transpose(0, 1), x), dim=0)
+    chunks = torch.cat((state["slow_chunk"].detach()[:, 1:].transpose(0, 1), x), dim=0)
     chunks = chunks.unfold(0, 5, 1).transpose(-1, -2)
 
     names = (
@@ -253,21 +284,17 @@ class SlowMemory(nn.Module):
         "bank_pose",
       )
     )
-    # Gathered tick rows have independent storage for backward. The bank, its
-    # scores, and pose tags are detached and can be written into a private copy.
-    persistent = {name: state[name].clone() for name in names}
+    # Stop credit at the segment boundary, not at every write inside it.
+    persistent = {name: state[name].detach().clone() for name in names}
+    initial = state["slow_readout"].detach()
     readouts = []
     for times, rows in zip(t.split(sizes), env.split(sizes), strict=True):
+      complete = rows.numel() == batch
       reset_rows = reset[times, rows]
       tick_input = {}
       for name, value in persistent.items():
-        previous = value[rows]
-        if name == "slow_gru":
-          previous = torch.where(reset_rows[:, None], 0.0, previous)
-        else:
-          reset_shape = (-1,) + (1,) * (previous.ndim - 1)
-          previous.masked_fill_(reset_rows.reshape(reset_shape), 0)
-        tick_input[name] = previous
+        previous = value if complete else value[rows]
+        tick_input[name] = select_rows(reset_rows, torch.zeros_like(previous), previous)
       tick_age = age[times, rows]
       valid = tick_age[:, None] >= self.chunk_min_ages
       tick_input["slow_age"] = tick_age
@@ -276,21 +303,23 @@ class SlowMemory(nn.Module):
         assert odom_poses is not None
         tick_input["odom_pose"] = odom_poses[times, rows].detach()
       slots = None if evictions is None else evictions[times, rows]
-      updated, _ = self._tick(tick_input, slots, "none")
+      updated, _ = self._tick(tick_input, slots, intervention)
       readouts.append(updated["slow_readout"])
       for name, value in persistent.items():
-        if name == "slow_gru":
+        if complete:
+          persistent[name] = updated[name]
+        elif name in ("bank", "slow_gru"):
           persistent[name] = value.index_copy(0, rows, updated[name])
         else:
           value.index_copy_(0, rows, updated[name])
 
     # A short block can end before the first tick in every row.
     if not readouts:
-      return state["slow_readout"][None].expand(steps, -1, -1)
+      return initial[None].expand(steps, -1, -1)
     table = x.new_zeros((steps * batch, 128)).index_copy_(
       0, t * batch + env, torch.cat(readouts)
     )
-    table = torch.cat((state["slow_readout"], table), dim=0)
+    table = torch.cat((initial, table), dim=0)
     latest = torch.where(ticks, time + 1, 0).cummax(0).values
     return table[latest * batch + torch.arange(batch, device=x.device)]
 

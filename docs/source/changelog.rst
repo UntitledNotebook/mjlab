@@ -30,6 +30,12 @@ Added
   bounded recurrent corrections to a frozen ``reset-moe`` controller. The
   evaluator can compare exported actors before and after PPO polish and report
   matched motion and stillness diagnostics.
+- Added age-normalized nine-clip memory retention, optional periodic coverage,
+  and tick-aligned supervision for clip, time and navigation. Use
+  ``--recipe blind-dagger --graft MODE --graft-from PATH`` to add a bounded motor
+  correction to a frozen controller. Use ``collect_odometry.py`` and
+  ``fit_odometer.py`` to fit on moving trajectories, then ``--odometer PATH``
+  to freeze the fitted odometer during training.
 - Added a privileged T0 preview for nine-clip tracking. Use ``--t0-preview long``
   to add poses 16 and 24 frames ahead or ``short-control`` to repeat the 4- and
   8-frame inputs. Continuations can decay the actor learning rate with
