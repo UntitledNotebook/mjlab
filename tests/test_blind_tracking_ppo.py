@@ -793,7 +793,10 @@ def test_blind_dagger_learning_checkpoint_and_polish(arm, tmp_path):
   sup.restart()
   env.reset()
   collect(trainer)
-  assert alg.update()["accepted_kl"] <= 0.02
+  polish = alg.update()
+  assert polish["accepted_kl"] <= 0.02
+  assert polish["preupdate_ratio_max_error"] < 1e-3
+  assert polish["preupdate_mean_action_drift"] < 1e-5
   for k, value in frozen.items():
     assert torch.equal(value, alg.core.state_dict()[k])
   env.close()

@@ -377,6 +377,15 @@ class BlindAuxPPO(PPO):
       independent_seed(env.cfg.seed or 0, self.gpu_global_rank, "action")
     )
 
+  @property
+  def match_gru_steps(self) -> bool:
+    # Packed cuDNN replay drifts from collection at polish's small action SD.
+    return self.core.arm == "staged" or (
+      self.options.blind_dagger
+      and self.staged_ppo_started
+      and self.core.arm in ("blind", "phys-future")
+    )
+
   def act(
     self, obs: TensorDict, phase_offset: torch.Tensor | None = None
   ) -> torch.Tensor:
@@ -395,8 +404,8 @@ class BlindAuxPPO(PPO):
       }
     reference = self.blind_actor.reference(saved)
     live_state = self.blind_actor.state
-    if self.core.arm == "staged":
-      # Use the replay minibatch width for the recurrent cell and hard decoder.
+    if self.match_gru_steps:
+      # Use the same recurrent kernel width for collection and replay.
       steps = [
         self.core.step(
           x[rows],
@@ -548,9 +557,7 @@ class BlindAuxPPO(PPO):
           outputs.append(output)
           hidden = torch.where(dones[step].bool(), 0.0, output)
         h = torch.stack(outputs)
-      elif core.arm == "staged":
-        # Packed cuDNN recurrent math differs from the single-step kernel.
-        # The staged hard decoder can amplify even small hidden-state drift.
+      elif self.match_gru_steps:
         hidden = state["h"].unsqueeze(0)
         outputs = []
         for step, sensor in enumerate(gru_input):
