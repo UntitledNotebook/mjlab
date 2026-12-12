@@ -13,6 +13,8 @@ import torch
 from mjlab.envs import ManagerBasedRlEnv
 from mjlab.managers.event_manager import RecomputeLevel, requires_model_fields
 
+from .motion import BlindTrackingMotion
+
 SUITE_VERSION = "blind9-v1"
 SUITE_SEEDS = {"dev": 710221, "fresh": 995231}
 
@@ -142,6 +144,58 @@ def apply_noise(x: torch.Tensor, keys: torch.Tensor, step: int) -> torch.Tensor:
   unit = 2 * counter_uniform(keys, step, 500, 64) - 1
   scale = x.new_tensor([0.05] * 3 + [0.2] * 3 + [0.01] * 29 + [0.025] * 29)
   return torch.cat((x[:, :64] + unit * scale, x[:, 64:]), -1)
+
+
+class MotionDiagnostics:
+  """Evaluator-only movement on the exact scored prefix, excluding reset."""
+
+  def __init__(self, cmd: BlindTrackingMotion, horizon: int):
+    self.cmd = cmd
+    self.previous = self._xy()
+    self.samples = self.previous.new_zeros(len(self.previous), horizon, 6)
+
+  def _xy(self) -> torch.Tensor:
+    cmd = self.cmd
+    ref = cmd.library.data["body_pos_w"][cmd.start_offsets + cmd.time_steps, 0, :2]
+    return torch.stack((cmd.robot_body_pos_w[:, 0, :2], ref), dim=1)
+
+  def record(self, step: int, finite: torch.Tensor) -> None:
+    cmd = self.cmd
+    xy = self._xy()
+    travel = (xy - self.previous).norm(dim=-1)
+    self.previous = xy
+    speed = cmd.robot.data.joint_vel[:, cmd.joint_ids].norm(dim=-1)
+    ref = cmd.library.data["joint_vel"][cmd.start_offsets + cmd.time_steps].norm(dim=-1)
+    planar = cmd.robot_body_lin_vel_w[:, 0, :2].norm(dim=-1)
+    still = (speed < 0.2) & (planar < 0.05)
+    row = torch.stack(
+      (travel[:, 0], travel[:, 1], speed, ref, still.float(), finite.float()), -1
+    )
+    self.samples[:, step] = torch.where(finite[:, None], row, 0.0)
+
+  def rows(self) -> list[dict]:
+    # A moving window has all 150 scored steps and at least 0.30 m of travel
+    # in the reference. Short failures have no complete three-second window.
+    output = []
+    for samples in self.samples.cpu():
+      travel, ref, speed, target, still, count = samples.sum(0).tolist()
+      window_ratio = None
+      if count >= 150:
+        windows = samples.unfold(0, 150, 1).sum(-1)
+        active = (windows[:, 5] == 150) & (windows[:, 1] >= 0.30)
+        if active.any():
+          window_ratio = float((windows[active, 0] / windows[active, 1]).quantile(0.5))
+      output.append(
+        {
+          "xy_m": travel,
+          "reference_xy_m": ref,
+          "xy_ratio": travel / ref if ref else None,
+          "moving_xy_ratio": window_ratio,
+          "joint_speed_ratio": speed / target if target else None,
+          "still_percent": 100 * still / count if count else None,
+        }
+      )
+    return output
 
 
 def common_prefix(

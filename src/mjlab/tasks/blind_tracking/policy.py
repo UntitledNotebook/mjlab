@@ -31,6 +31,7 @@ ARMS = (
   "dynamics",
   "moe-t1",
   "reset-moe",
+  "reset-residual",
   "staged",
   "mem-dual",
   "mem-fifo",
@@ -39,7 +40,8 @@ ARMS = (
 )
 ORACLES = ("t0", "spec-t1", "known-clip", "moe-t1")
 DETACHED = ("detached", "t0-latent")
-MOE_ARMS = ("moe-t1", "reset-moe", "staged")
+RESET_ARMS = ("reset-moe", "reset-residual")
+MOE_ARMS = ("moe-t1", *RESET_ARMS, "staged")
 HISTORY = ("t0", "spec-t1", "explicit", "hybrid", *MOE_ARMS, *DETACHED)
 STAGED_WARMUP_STEPS = 25
 STAGED_STATE_KEYS = (
@@ -252,7 +254,7 @@ class ResetEstimator(nn.Module):
       nn.Linear(512, 9 * self.bins),
     )
 
-  def decode(self, x93: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+  def _scores(self, x93: torch.Tensor):
     x = torch.cat((x93[:, 6:35], 4.0 * x93[:, 35:64]), 1)
     logits = self.net((x - self.mean) / self.scale)
     best = logits.argmax(1)
@@ -262,9 +264,43 @@ class ResetEstimator(nn.Module):
     indices = clip[:, None] * self.bins + bins.clamp(0, self.bins - 1)
     values = logits.gather(1, indices)
     values = values.masked_fill((bins < 0) | (bins >= self.bins), -torch.inf)
-    frame = self.spacing * (values.softmax(1) * bins).sum(1)
+    weights = values.softmax(1)
+    frame = self.spacing * (weights * bins).sum(1)
     # Preserve ties-to-even. The CUDA TorchScript fuser rounds half frames up.
-    return clip, frame.round_().long().clamp(0, self.scope_frames - 1)
+    frame_id = frame.round_().long().clamp(0, self.scope_frames - 1)
+    return clip, frame_id, weights, logits
+
+  def decode(self, x93: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    clip, frame, _, _ = self._scores(x93)
+    return clip, frame
+
+  @torch.jit.export
+  def with_confidence(
+    self,
+    raw: torch.Tensor,
+    first: torch.Tensor,
+    clip: torch.Tensor,
+    frame: torch.Tensor,
+    conf: torch.Tensor,
+    margin: torch.Tensor,
+  ):
+    frame = (frame + 1).clamp(0, self.scope_frames - 1)
+    rows = first.nonzero().flatten()
+    if rows.numel() > 0:
+      new_clip, new_frame, weights, logits = self._scores(raw.index_select(0, rows))
+      top = logits.topk(2, dim=1).values
+      gap = top[:, 0] - top[:, 1]
+      entropy = -(weights * weights.clamp_min(1e-8).log()).sum(1)
+      # Spread in local bins. Center before squaring, including at the boundaries.
+      center = (weights * self.bin_offsets).sum(1, keepdim=True)
+      spread = (weights * (self.bin_offsets - center).square()).sum(1).sqrt()
+      bounded = (gap * 0.2).contiguous().tanh()
+      features = torch.stack((bounded, entropy, spread), dim=1)
+      conf = conf.index_copy(0, rows, features)
+      margin = margin.index_copy(0, rows, gap[:, None])
+      clip = clip.index_copy(0, rows, new_clip)
+      frame = frame.index_copy(0, rows, new_frame)
+    return clip, frame, conf, margin
 
   def forward(
     self,
@@ -282,8 +318,22 @@ class ResetEstimator(nn.Module):
     return clip, frame
 
 
+@torch.jit.script
+def _gru_cell(
+  x: torch.Tensor,
+  h: torch.Tensor,
+  wi: torch.Tensor,
+  wh: torch.Tensor,
+  bi: torch.Tensor,
+  bh: torch.Tensor,
+) -> torch.Tensor:
+  # Scripting retains the backend-specific cell instead of tracing CPU gates.
+  return torch.gru_cell(x, h, wi, wh, bi, bh)
+
+
 class PolicyCore(nn.Module):
   frequencies: torch.Tensor
+  residual_scale: torch.Tensor
   projection: torch.Tensor
 
   def __init__(
@@ -314,9 +364,9 @@ class PolicyCore(nn.Module):
     self.memory_mode = arm.removeprefix("mem-") if arm.startswith("mem-") else graft
     self.normalizer = FrozenRolloutNormalizer(93)
     self.register_buffer("frequencies", 2.0 ** torch.arange(11 if full else 8))
-    if arm == "reset-moe":
+    if arm in RESET_ARMS:
       self.reset_estimator = ResetEstimator(self.scope_frames)
-    if self.recurrent:
+    elif self.recurrent:
       self.gru = nn.GRU(93, 512)
     if self.memory_mode is not None:
       self.memory = SlowMemory(self.memory_mode)
@@ -346,8 +396,19 @@ class PolicyCore(nn.Module):
     self.trunk = mlp(width, 29)
     if arm in MOE_ARMS:
       self.expert_projection = nn.Linear(256, 512, bias=False)
-    if arm == "reset-moe":
+    if arm in RESET_ARMS:
       self.requires_grad_(False)
+    if arm == "reset-residual":
+      self.input_encoder = nn.Sequential(
+        nn.Linear(93, 256), nn.LayerNorm(256), nn.SiLU()
+      )
+      self.gru = nn.GRU(256, 512)
+      self.residual_head = nn.Sequential(
+        nn.Linear(512 + 279 + 3, 256), nn.ELU(), nn.Linear(256, 29)
+      )
+      nn.init.zeros_(self.residual_head[2].get_parameter("weight"))
+      nn.init.zeros_(self.residual_head[2].get_parameter("bias"))
+      self.register_buffer("residual_scale", torch.ones(29))
     if arm in ("explicit", "hybrid"):
       self.coordinates = CoordinateHead()
     if arm in ("hybrid", "staged"):
@@ -368,6 +429,26 @@ class PolicyCore(nn.Module):
     for name in ("experts", "expert_projection", "trunk", "normalizer"):
       getattr(self, name).load_state_dict(getattr(source, name).state_dict())
 
+  def load_reset_parent(self, parent: "PolicyCore") -> None:
+    self.load_moe_controller(parent)
+    self.reset_estimator.load_state_dict(parent.reset_estimator.state_dict())
+
+  def residual_cell(self, encoded: torch.Tensor, hidden: torch.Tensor):
+    # cuDNN's single-step GRU can use reduced precision even in FP32 mode.
+    # Use the same GRU weights and cell operation for export and replay.
+    return _gru_cell(
+      encoded,
+      hidden,
+      self.gru.get_parameter("weight_ih_l0"),
+      self.gru.get_parameter("weight_hh_l0"),
+      self.gru.get_parameter("bias_ih_l0"),
+      self.gru.get_parameter("bias_hh_l0"),
+    )
+
+  def motor_residual(self, h: torch.Tensor, prop: torch.Tensor, conf: torch.Tensor):
+    logits = self.residual_head(torch.cat((h, prop, conf), dim=-1))
+    return (self.residual_scale * logits.tanh().contiguous()).contiguous()
+
   def initial(self, x: torch.Tensor) -> MemoryState:
     b = x.shape[0]
     state = {}
@@ -377,7 +458,9 @@ class PolicyCore(nn.Module):
       )
     if self.recurrent:
       state["h"] = x.new_zeros((b, 512))
-    if self.arm == "reset-moe":
+    if self.arm == "reset-residual":
+      state.update(reset_conf=x.new_zeros((b, 3)), reset_margin=x.new_zeros((b, 1)))
+    if self.arm in RESET_ARMS:
       state.update(
         clip=x.new_zeros((b,), dtype=torch.long),
         frame=x.new_zeros((b,), dtype=torch.long),
@@ -459,6 +542,7 @@ class PolicyCore(nn.Module):
     intervention: str = "none",
     offset: int = 0,
     detach_residual: bool = False,
+    reset_conf: torch.Tensor | None = None,
   ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     arm = self.arm
     extra = None
@@ -510,14 +594,22 @@ class PolicyCore(nn.Module):
     initial = self.trunk[0](x)
     if extra is not None:
       initial = initial + extra
-    if arm == "reset-moe":
+    if arm in RESET_ARMS:
       # Keep TorchScript from fusing the addition with ELU after its first
       # CUDA call. Fused ELU rounds differently on identical observations.
       initial = initial.contiguous()
     latent = self.trunk[5](
       self.trunk[4](self.trunk[3](self.trunk[2](self.trunk[1](initial))))
     )
-    return self.trunk[6](latent), latent, h
+    mean = self.trunk[6](latent)
+    if arm == "reset-residual":
+      # Return the exact frozen base action for rollout replay and the anchor.
+      parent = mean
+      if intervention != "zero-residual":
+        assert reset_conf is not None
+        mean = parent + self.motor_residual(h, x, reset_conf)
+      return mean, parent, h
+    return mean, latent, h
 
   @staticmethod
   def _intervene(
@@ -544,7 +636,18 @@ class PolicyCore(nn.Module):
     state = dict(state)
     x = self.normalizer(raw)
     staged = None
-    if self.arm == "reset-moe":
+    if self.arm == "reset-residual":
+      clip, frame, conf, margin = self.reset_estimator.with_confidence(
+        raw,
+        ~state["seen"],
+        state["clip"],
+        state["frame"],
+        state["reset_conf"],
+        state["reset_margin"],
+      )
+      state.update(clip=clip, frame=frame, reset_conf=conf, reset_margin=margin)
+      staged = clip, frame
+    elif self.arm == "reset-moe":
       staged = self.reset_estimator(raw, ~state["seen"], state["clip"], state["frame"])
       state["clip"], state["frame"] = staged
     if self.has_history:
@@ -558,7 +661,9 @@ class PolicyCore(nn.Module):
       prop = x
     h = x[:, :0]
     eviction = torch.full_like(raw[:, 0], NO_EVICTION, dtype=torch.uint8)
-    if self.recurrent:
+    if self.arm == "reset-residual":
+      h = state["h"] = self.residual_cell(self.input_encoder(x), state["h"])
+    elif self.recurrent:
       encoded = self.estimator_normalizer(raw) if self.arm in DETACHED else x
       _, hidden = self.gru(encoded.unsqueeze(0), state["h"].unsqueeze(0))
       h = state["h"] = hidden.squeeze(0)
@@ -590,6 +695,7 @@ class PolicyCore(nn.Module):
       staged,
       intervention=intervention,
       offset=offset,
+      reset_conf=state.get("reset_conf"),
     )
     return action, latent, h, state, slot
 
@@ -612,7 +718,9 @@ class BlindDeploymentActor(nn.Module):
     self, x93: torch.Tensor, state: MemoryState
   ) -> tuple[torch.Tensor, MemoryState]:
     prop, hidden, staged, state, _ = self.core.observe(x93, state, dense=True)
-    action, _, _ = self.core.action_features(prop, hidden, x93[:, :0], staged)
+    action, _, _ = self.core.action_features(
+      prop, hidden, x93[:, :0], staged, reset_conf=state.get("reset_conf")
+    )
     return action, state
 
 
@@ -646,7 +754,7 @@ class _ScriptedExport(nn.Module):
 
 def export_actor(core: PolicyCore, path: Path) -> None:
   actor = BlindDeploymentActor(deepcopy(core).cpu().eval())
-  if core.arm == "reset-moe":
+  if core.arm in RESET_ARMS:
     # Preserve the empty-reset branch inside the traced motor controller.
     actor.core.set_submodule(
       "reset_estimator", torch.jit.script(actor.core.reset_estimator)

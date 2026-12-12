@@ -4,10 +4,18 @@ from enum import IntEnum
 
 import torch
 from tensordict import TensorDict
+from torch.distributed import distributed_c10d as dist
 from torch.nn import functional as F
 
 from .policy import STAGED_WARMUP_STEPS, FrozenRolloutNormalizer
-from .rl import BlindActor, BlindAuxPPO, independent_seed, observation, rank_mean
+from .rl import (
+  BlindActor,
+  BlindAuxPPO,
+  gradients,
+  independent_seed,
+  observation,
+  rank_mean,
+)
 
 
 class TrainingPhase(IntEnum):
@@ -40,7 +48,7 @@ def oracle_probability(phase: TrainingPhase, iteration: int, total: int) -> floa
 
 def rollout_action(
   alg: BlindAuxPPO,
-  supervisor: "StagedTraining | None",
+  supervisor: "StagedTraining | BlindDagger | None",
   phase: TrainingPhase,
   obs: TensorDict,
   probability: float,
@@ -215,3 +223,203 @@ class StagedTraining:
     if warm_critic:
       diagnostics["critic_warmup_loss"] = value
     return {"imitation": action, "aux": aux, **alg.last_grad_metrics, **diagnostics}
+
+
+def blind_phase(iteration: int, total: int, residual: bool) -> TrainingPhase:
+  if iteration < total // 10:
+    return TrainingPhase.CALIBRATION
+  if not residual and iteration < total * 4 // 10:
+    return TrainingPhase.MIXED_DAGGER
+  if iteration < total * 9 // 10:
+    return TrainingPhase.STUDENT_DAGGER
+  return TrainingPhase.PPO
+
+
+class BlindDagger:
+  """Use only T0 labels. The embedded parent supplies residual calibration actions."""
+
+  def __init__(
+    self,
+    alg: BlindAuxPPO,
+    label_teacher: BlindActor,
+    total: int,
+    seed: int,
+    controller_source: BlindActor | None = None,
+  ):
+    self.alg = alg
+    self.residual = alg.core.arm == "reset-residual"
+    self.total = total
+    self.label_teacher = label_teacher
+    self.behavior_teacher = None if self.residual else label_teacher
+    self.labels = torch.empty_like(alg.storage.actions)
+    self.assisted = torch.zeros_like(self.labels[..., 0], dtype=torch.bool)
+    self.mixing = torch.zeros_like(self.assisted[0])
+    self.pending = torch.ones_like(self.mixing)
+    self.rng = torch.Generator(device=self.labels.device).manual_seed(seed)
+    self.label_stats = FrozenRolloutNormalizer(29, epsilon=1e-4).to(self.labels.device)
+    self.margins = torch.empty(0)
+    self._verify_roles(controller_source)
+
+  @torch.no_grad()
+  def _verify_roles(self, controller_source: BlindActor | None) -> None:
+    if (
+      self.label_teacher.core.arm != "t0"
+      or self.label_teacher.core.full != self.alg.core.full
+    ):
+      raise ValueError("blind-dagger labels require a same-scope T0 teacher")
+    if self.residual != (controller_source is not None):
+      raise ValueError("Only reset-residual requires a reset-moe controller source")
+    raw = self.labels.new_full((2, 93), 0.1)
+    geometry = raw.new_full((2, 1260), -0.2)
+    sample = TensorDict({"actor": raw, "geometry": geometry}, batch_size=[2])
+    label = self.label_teacher(sample)
+    self.label_teacher.reset()
+    t0 = self.label_teacher.core
+    expected = t0.step(raw, t0.initial(raw), geometry)[0]
+    if not torch.equal(label, expected):
+      raise ValueError("Label teacher failed T0 mean-action parity")
+    if controller_source is not None:
+      source = controller_source.core
+      if source.arm != "reset-moe" or source.full != self.alg.core.full:
+        raise ValueError("Expected a frozen reset-moe controller")
+      self.alg.core.load_reset_parent(source)
+      # With true coordinates the reset controller executes its MoE-T1 exactly.
+      last = source.scope_frames - 1
+      coordinates = raw.new_tensor([[1, 20, last], [4, 127, last]])
+      moe = source.step(raw, source.initial(raw), coordinates, "true-both")[0]
+      if torch.equal(label, moe):
+        raise ValueError("MoE controller must not supply blind-dagger labels")
+
+  def probability(self, iteration: int) -> float:
+    if self.behavior_teacher is None:
+      return 0.0
+    start, end = self.total // 10, self.total * 4 // 10
+    if iteration < start:
+      return 1.0
+    return 0.5 * max(0, end - 1 - iteration) / (end - 1 - start)
+
+  def warm_critic(self) -> bool:
+    return self.residual or self.alg.completed_updates >= self.total * 3 // 4
+
+  @torch.no_grad()
+  def collect_action(self, obs: TensorDict, probability: float) -> torch.Tensor:
+    alg = self.alg
+    alg.act(obs)
+    params = alg.transition.distribution_params
+    assert params is not None
+    student = params[0]
+    target = self.label_teacher(obs)
+    step = alg.storage.step
+    self.labels[step].copy_(target)
+    if self.behavior_teacher is not None:
+      rows = self.pending.nonzero().flatten()
+      if rows.numel():
+        self.mixing[rows] = (
+          torch.rand(rows.numel(), device=student.device, generator=self.rng)
+          < probability
+        )
+      self.pending.zero_()
+    self.assisted[step].copy_(self.mixing)
+    action = torch.where(self.mixing[:, None], target, student)
+    alg.transition.actions = action
+    return action
+
+  def reset(self, dones: torch.Tensor) -> None:
+    self.label_teacher.reset(dones)
+    self.pending.copy_(dones.reshape(-1))
+
+  def restart(self) -> None:
+    """A simulator-wide reset starts entirely new teacher and student histories."""
+    self.label_teacher.reset()
+    self.alg.blind_actor.reset()
+    self.mixing.zero_()
+    self.pending.fill_(True)
+
+  def state_dict(self) -> dict:
+    return {
+      "rng": self.rng.get_state(),
+      "mixing": self.mixing.cpu().clone(),
+      "pending": self.pending.cpu().clone(),
+      "margins": self.margins,
+      "label_stats": {
+        key: value.cpu().clone() for key, value in self.label_stats.state_dict().items()
+      },
+    }
+
+  def load_state_dict(self, state: dict) -> None:
+    self.rng.set_state(state["rng"].cpu())
+    self.mixing.copy_(state["mixing"])
+    self.pending.copy_(state["pending"])
+    self.margins = state["margins"].cpu()
+    self.label_stats.load_state_dict(state["label_stats"])
+
+  def _calibrate(self) -> None:
+    self.label_stats.accumulate(self.labels)
+    self.label_stats.commit()
+    if self.residual:
+      alg = self.alg
+      alg.core.residual_scale.copy_(self.label_stats.std.clamp_min(0.05))
+      # Count each reset once, independent of episode length and rollout cuts.
+      first = torch.cat(
+        (~alg.rollout_state["seen"][None], alg.storage.dones[:-1, :, 0].bool())
+      )
+      starts = alg.reset_margin[first].cpu()
+      parts = [starts] * alg.gpu_world_size
+      if alg.is_multi_gpu:
+        dist.all_gather_object(parts, starts)
+      self.margins = torch.cat((self.margins, *parts))
+
+  def update(self, phase: TrainingPhase) -> dict[str, float]:
+    alg = self.alg
+    calibration = phase == TrainingPhase.CALIBRATION
+    if calibration:
+      self._calibrate()
+    scale = self.label_stats.std.clamp_min(0.05)
+    threshold = float(self.margins.quantile(0.5)) if self.residual else 0.0
+    train_actor = not (calibration and self.residual)
+    train_critic = self.warm_critic()
+    values, losses = [], []
+    gru_norm = 0.0
+    for epoch in range(alg.num_learning_epochs):
+      for mb, rows in enumerate(alg.blocks()):
+        if train_critic:
+          value = alg.blind_critic(alg.data[:, rows])
+          critic_loss = F.mse_loss(value, alg.storage.returns[:, rows])
+          alg._optimizer_step(alg.critic_optimizer, alg.value_parameters, critic_loss)
+          values.append(critic_loss.detach())
+        if not train_actor:
+          continue
+        mean, hidden = alg.replay(rows)
+        error = (mean - self.labels[:, rows]) / scale
+        imitation = F.smooth_l1_loss(error, torch.zeros_like(error))
+        if epoch == alg.num_learning_epochs - 1 and mb == alg.num_mini_batches - 1:
+          gru_norm = float(gradients(imitation, list(alg.core.gru.parameters())).norm())
+        anchor = imitation.new_zeros(())
+        if self.residual:
+          delta = (mean - alg.parent_actions[:, rows]) / scale
+          confident = alg.reset_margin[:, rows] >= threshold
+          anchor = (delta.square().mean(-1) * confident).mean()
+        aux = imitation.new_zeros(())
+        weight = 0.0
+        if alg.aux.arm == "phys-future":
+          aux = alg.auxiliary(rows, hidden)
+          weight = alg.grad_weight(imitation, aux)
+        loss = imitation + 0.1 * anchor + weight * aux
+        alg._optimizer_step(alg.actor_optimizer, alg.actor_parameters, loss)
+        losses.append(torch.stack((imitation, anchor, aux)).detach())
+    alg.commit()
+    alg.storage.clear()
+    alg.completed_updates += 1
+    metrics = {
+      "teacher_fraction": float(rank_mean(self.assisted.float().mean())),
+      "label_scale": float(scale.mean()),
+      "gru_imitation_grad": gru_norm,
+      "margin_threshold": threshold,
+      **alg.last_grad_metrics,
+    }
+    if losses:
+      action, penalty, aux_loss = torch.stack(losses).mean(0).tolist()
+      metrics.update(imitation=action, anchor=penalty, aux=aux_loss)
+    if values:
+      metrics["critic_warmup_loss"] = float(torch.stack(values).mean())
+    return metrics

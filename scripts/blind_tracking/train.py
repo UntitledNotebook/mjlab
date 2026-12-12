@@ -43,8 +43,10 @@ from mjlab.tasks.blind_tracking.rl import (
   make_runner_cfg,
 )
 from mjlab.tasks.blind_tracking.staged import (
+  BlindDagger,
   StagedTraining,
   TrainingPhase,
+  blind_phase,
   configure_staged_parameters,
   oracle_probability,
   rollout_action,
@@ -68,9 +70,13 @@ def parse_args() -> argparse.Namespace:
     "--sampler", choices=("uniform", "hard", "event-hard"), default="uniform"
   )
   parser.add_argument("--teacher")
+  parser.add_argument("--parent", help="Same-scope reset-moe controller source")
+  parser.add_argument("--blind-aux", action="store_true")
   parser.add_argument("--oracle", "--oracle-run")
   parser.add_argument(
-    "--recipe", choices=("ppo", "oracle-dagger", "reset-fit"), default="ppo"
+    "--recipe",
+    choices=("ppo", "oracle-dagger", "reset-fit", "blind-dagger"),
+    default="ppo",
   )
   parser.add_argument("--graft", choices=("dual", "fifo", "selective", "odom"))
   parser.add_argument("--resume")
@@ -110,6 +116,21 @@ def parse_args() -> argparse.Namespace:
     for v in (args.actor_lr, args.critic_lr, args.actor_lr_max, args.ppo_kl_limit)
   ):
     parser.error("learning rates and the KL limit must be positive")
+  blind = args.recipe == "blind-dagger"
+  if blind and (
+    args.arm not in ("blind", "phys-future", "reset-residual") or not args.teacher
+  ):
+    parser.error(
+      "blind-dagger needs blind, phys-future or reset-residual and T0 --teacher"
+    )
+  if args.arm == "reset-residual" and not (blind and args.parent):
+    parser.error("reset-residual requires --recipe blind-dagger and --parent")
+  if args.parent and args.arm != "reset-residual":
+    parser.error("--parent is the controller source for reset-residual only")
+  if args.blind_aux and not blind:
+    parser.error("--blind-aux is specific to blind-dagger")
+  if blind and args.extra_updates:
+    parser.error("blind-dagger phases use the total update budget")
   fitting = args.recipe == "reset-fit"
   if args.seed is None:
     args.seed = 677 if fitting else 42
@@ -151,14 +172,15 @@ def geometry(args: argparse.Namespace) -> tuple[int, int, int, int]:
   full = args.task == FULL_TASK
   staged = args.arm == "staged" and not args.graft
   # Preserve 98,304 decisions per excerpt update with a longer staged sequence.
-  excerpt_steps = 48 if args.arm == "staged" else 24
+  blind = args.recipe == "blind-dagger"
+  excerpt_steps = 48 if args.arm == "staged" or blind else 24
   standard = (2048, 192) if full else (98304 // excerpt_steps, excerpt_steps)
   if args.budget == "smoke":
     envs, steps = standard if args.profile else (64, 32 if full else excerpt_steps)
     return (
       args.global_envs or envs,
       args.steps or steps,
-      args.iterations or (5 if staged else 2),
+      args.iterations or (10 if blind else 5 if staged else 2),
       args.epochs or 1,
     )
   envs, steps = standard
@@ -262,7 +284,9 @@ def run_reset_fit(args: argparse.Namespace, log_dir: Path) -> None:
   print(f"Finished {log_dir}", flush=True)
 
 
-def rank_state(runner: BlindTrackingRunner, supervisor: StagedTraining | None) -> dict:
+def rank_state(
+  runner: BlindTrackingRunner, supervisor: StagedTraining | BlindDagger | None
+) -> dict:
   alg = runner.blind_algorithm
   cmd = motion(alg.env.unwrapped)
   state: dict = {
@@ -273,7 +297,9 @@ def rank_state(runner: BlindTrackingRunner, supervisor: StagedTraining | None) -
   }
   if cmd.events:
     state["events"] = cmd.events.state_dict()
-  if supervisor:
+  if isinstance(supervisor, BlindDagger):
+    state["blind_dagger"] = supervisor.state_dict()
+  elif supervisor:
     state["dagger"] = supervisor.rng.get_state()
     state["label_stats"] = {
       key: val.cpu() for key, val in supervisor.label_stats.state_dict().items()
@@ -284,7 +310,9 @@ def rank_state(runner: BlindTrackingRunner, supervisor: StagedTraining | None) -
 
 
 def restore_rank_state(
-  runner: BlindTrackingRunner, supervisor: StagedTraining | None, state: dict
+  runner: BlindTrackingRunner,
+  supervisor: StagedTraining | BlindDagger | None,
+  state: dict,
 ) -> None:
   alg = runner.blind_algorithm
   cmd = motion(alg.env.unwrapped)
@@ -294,7 +322,10 @@ def restore_rank_state(
   cmd.failure_ema.copy_(state["failure_ema"])
   if cmd.events:
     cmd.events.load_state_dict(state["events"])
-  if supervisor:
+  if isinstance(supervisor, BlindDagger):
+    supervisor.load_state_dict(state["blind_dagger"])
+    supervisor.restart()
+  elif supervisor:
     supervisor.rng.set_state(state["dagger"].cpu())
     supervisor.label_stats.load_state_dict(state["label_stats"])
     if supervisor.jitter:
@@ -321,7 +352,12 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
   staged = args.arm == "staged" and args.graft is None
   if staged and (iterations < 5 or iterations % 5):
     raise ValueError("Staged training needs a positive multiple of five updates")
-  has_supervision = staged or args.recipe == "oracle-dagger" or args.arm == "t0-latent"
+  blind = args.recipe == "blind-dagger"
+  if blind and iterations < 10:
+    raise ValueError("blind-dagger needs at least ten updates for its three stages")
+  has_supervision = (
+    blind or staged or args.recipe == "oracle-dagger" or args.arm == "t0-latent"
+  )
   cfg = make_env_cfg(
     args.task,
     args.arm,
@@ -338,7 +374,7 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
     args.task == FULL_TASK,
     args.future_include_nav,
     args.aux_weight,
-    args.aux_grad_cap,
+    args.aux_grad_cap or (blind and (args.blind_aux or args.arm == "phys-future")),
     args.detach_explicit,
     args.graft,
     args.staged_trunk_lr_scale,
@@ -347,6 +383,8 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
     critic_lr=args.critic_lr,
     ppo_kl_limit=args.ppo_kl_limit,
     freeze_actor_normalizer=args.freeze_actor_normalizer,
+    blind_dagger=blind,
+    blind_aux=args.blind_aux,
   )
   checkpoint = checkpoint_path(args.resume) if args.resume else None
   if checkpoint is not None and args.arm in ("staged", "hier-time"):
@@ -379,7 +417,22 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
     teacher, sources["teacher"] = load_source(
       args.teacher, "t0", args.task, device, fingerprints
     )
-    if args.arm == "t0-latent":
+    if blind:
+      sources["label_teacher"] = sources.pop("teacher")
+      controller = None
+      if args.parent:
+        controller, sources["controller_source"] = load_source(
+          args.parent, "reset-moe", args.task, device, fingerprints
+        )
+      sources["behavior_teacher"] = None if controller else sources["label_teacher"]
+      supervisor = BlindDagger(
+        alg,
+        teacher,
+        iterations,
+        independent_seed(args.seed, rank, "episode-mix"),
+        controller,
+      )
+    elif args.arm == "t0-latent":
       alg.latent_teacher = teacher
     else:
       if staged:
@@ -398,6 +451,12 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
   resume_state = None
   if checkpoint is not None:
     parent = source_manifest(checkpoint, args.arm, args.task, fingerprints)
+    if blind:
+      if parent["iterations"] != iterations:
+        raise ValueError("Resuming blind-dagger requires its original phase budget")
+      for key in ("label_teacher", "controller_source"):
+        if key in sources and parent[key]["sha256"] != sources[key]["sha256"]:
+          raise ValueError(f"Resumed blind-dagger changed {key}")
     load_cfg = (
       None
       if not (args.graft or args.extra_updates)
@@ -448,7 +507,7 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
   else:
     obs = wrapped.get_observations()
 
-  def save(name: str) -> None:
+  def save(name: str, *, dagger_stage: bool = False) -> None:
     # All ranks participate, including when only rank zero writes the file.
     local = rank_state(runner, supervisor)
     ranks = [local] * world_size
@@ -457,7 +516,11 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
     if rank == 0:
       runner.current_learning_iteration = alg.completed_updates
       cost = parent_cost + (alg.completed_updates - start) * global_envs * steps
-      runner.save(str(log_dir / name), {"ranks": ranks, "global_transitions": cost})
+      infos = {"ranks": ranks, "global_transitions": cost}
+      if dagger_stage:
+        runner.save_dagger_stage(log_dir / name, infos)
+      else:
+        runner.save(str(log_dir / name), infos)
 
   if args.extra_updates:
     save("extra_0.pt")
@@ -519,16 +582,28 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
   last_phase = None
   torch.cuda.reset_peak_memory_stats()
   for iteration in range(start, iterations):
-    phase = (
-      training_phase(iteration, iterations)
-      if staged
-      else (
+    if isinstance(supervisor, BlindDagger):
+      phase = blind_phase(iteration, iterations, supervisor.residual)
+      probability = supervisor.probability(iteration)
+    elif staged:
+      phase = training_phase(iteration, iterations)
+      probability = oracle_probability(phase, iteration, iterations)
+    else:
+      phase = (
         TrainingPhase.STUDENT_DAGGER
         if args.recipe == "oracle-dagger"
         else TrainingPhase.PPO
       )
-    )
+      probability = 0.0
     if phase != last_phase:
+      if isinstance(supervisor, BlindDagger) and phase in (
+        TrainingPhase.STUDENT_DAGGER,
+        TrainingPhase.PPO,
+      ):
+        if phase == TrainingPhase.PPO and not alg.staged_ppo_started:
+          alg.begin_staged_ppo()
+        supervisor.restart()
+        obs, _ = wrapped.reset()
       if args.arm == "staged":
         configure_staged_parameters(alg, phase)
       if (
@@ -540,7 +615,6 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
         obs, _ = wrapped.reset()
         alg.blind_actor.reset()
     last_phase = phase
-    probability = oracle_probability(phase, iteration, iterations) if staged else 0.0
     rollout_std = float(alg.blind_actor.distribution.std_param.detach().mean())
     initial_lr = alg.learning_rate
     t0 = time.perf_counter()
@@ -581,8 +655,10 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
         finite = position_error.isfinite()
         position_stats[0] += torch.where(finite, position_error, 0.0).sum()
         position_stats[1] += finite.sum()
-      if phase == TrainingPhase.PPO or (
-        staged and phase == TrainingPhase.STUDENT_DAGGER
+      if (
+        phase == TrainingPhase.PPO
+        or (staged and phase == TrainingPhase.STUDENT_DAGGER)
+        or (isinstance(supervisor, BlindDagger) and supervisor.warm_critic())
       ):
         alg.compute_returns(obs)
     exposure += rollout_exposure
@@ -669,6 +745,15 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
       for key, value in record.items():
         if isinstance(value, (int, float)):
           writer.add_scalar(key, value, iteration + 1)
+    if isinstance(supervisor, BlindDagger):
+      next_phase = blind_phase(iteration + 1, iterations, supervisor.residual)
+      if phase != next_phase:
+        name = (
+          "pre_ppo" if next_phase == TrainingPhase.PPO else f"dagger_{iteration + 1}"
+        )
+        save(f"{name}.pt", dagger_stage=True)
+        if rank == 0:
+          write_manifest(manifest_path, manifest)
     if staged:
       next_phase = training_phase(iteration + 1, iterations)
       if (

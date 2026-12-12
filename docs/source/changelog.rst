@@ -26,6 +26,10 @@ Added
   for full nine-clip T0 policies, and episode-level phase jitter for MoE-T1
   distillation. Use ``--ppo-kl-limit`` to bound actor changes each epoch
   while the critic continues learning.
+- Added the nine-clip ``blind-dagger`` recipe for direct GRU imitation and
+  bounded recurrent corrections to a frozen ``reset-moe`` controller. The
+  evaluator can compare exported actors before and after PPO polish and report
+  matched motion and stillness diagnostics.
 
 Fixed
 ^^^^^

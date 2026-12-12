@@ -65,6 +65,8 @@ class BlindOptions:
   critic_lr: float | None = None
   ppo_kl_limit: float | None = None
   freeze_actor_normalizer: bool = False
+  blind_dagger: bool = False
+  blind_aux: bool = False
 
   def match_checkpoint_hierarchy(self, checkpoint: dict) -> None:
     if self.arm == "staged":
@@ -279,11 +281,12 @@ class BlindAuxPPO(PPO):
       width,
       has_memory,
       hierarchy_nonlinear=options.hierarchy_nonlinear,
+      blind_aux=options.blind_aux,
     ).to(device)
     self.ref_targets = None
     if arm == "future-pose":
       self.ref_targets = ReferenceTargets(motion(env.unwrapped), 12, (5, 15))
-    elif has_memory or arm in FUTURE_ARMS:
+    elif has_memory or self.aux.arm in FUTURE_ARMS:
       offsets = (1, 4, 8, 16) if has_memory else (1, 2, 4, 8, 16)
       self.ref_targets = ReferenceTargets(motion(env.unwrapped), width, offsets)
 
@@ -306,12 +309,16 @@ class BlindAuxPPO(PPO):
       if id(p) not in separate and p.requires_grad
     ]
     self.value_parameters = list(critic.parameters())
-    self.ppo_kl_limit = options.ppo_kl_limit
+    self.ppo_kl_limit = None if options.blind_dagger else options.ppo_kl_limit
     default_lr = self.learning_rate
     self.actor_lr_max = options.actor_lr_max or (
       3e-4 if self.ppo_kl_limit is not None else 1e-2
     )
     self.learning_rate = min(options.actor_lr or self.learning_rate, self.actor_lr_max)
+    if options.blind_dagger:
+      # CLI actor rates control polish. Imitation starts with its own schedule.
+      self.learning_rate = 1e-4 if arm == "reset-residual" else default_lr
+      default_lr = 3e-4
     # RSL's checkpoint API uses self.optimizer for the actor.
     self.actor_optimizer = torch.optim.Adam(
       self.actor_parameters, lr=self.learning_rate
@@ -328,6 +335,12 @@ class BlindAuxPPO(PPO):
     self.odom_optimizer = (
       torch.optim.Adam(self.odom_parameters, lr=1e-3) if self.odom_parameters else None
     )
+    if arm == "reset-residual":
+      # Cache only outputs of the immutable controller. Recompute the entire
+      # trainable branch, including recurrent state, on every replay.
+      self.parent_actions = torch.empty_like(storage.actions)
+      self.reset_conf = storage.actions.new_empty(steps, env.num_envs, 3)
+      self.reset_margin = storage.actions.new_empty(steps, env.num_envs)
     self.evictions = torch.full(
       (steps, env.num_envs), 255, device=device, dtype=torch.uint8
     )
@@ -345,7 +358,9 @@ class BlindAuxPPO(PPO):
     )
     self.completed_updates = 0
     self.adapt_actor_normalizer = (
-      not options.freeze_actor_normalizer and self.ppo_kl_limit is None
+      arm != "reset-residual"
+      and not options.freeze_actor_normalizer
+      and self.ppo_kl_limit is None
     )
     self.staged_ppo_started = False
     self.rollback_count = 0
@@ -396,9 +411,14 @@ class BlindAuxPPO(PPO):
       }
       slot = torch.cat([step[4] for step in steps])
     else:
-      mean, _, _, self.blind_actor.state, slot = self.core.step(
+      mean, base, _, self.blind_actor.state, slot = self.core.step(
         x, live_state, reference
       )
+      if self.core.arm == "reset-residual":
+        step = self.storage.step
+        self.parent_actions[step].copy_(base)
+        self.reset_conf[step].copy_(self.blind_actor.state["reset_conf"])
+        self.reset_margin[step].copy_(self.blind_actor.state["reset_margin"][:, 0])
     self.evictions[self.storage.step].copy_(slot)
     if self.odom_poses is not None:
       self.odom_poses[self.storage.step].copy_(self.blind_actor.state["odom_pose"])
@@ -492,6 +512,11 @@ class BlindAuxPPO(PPO):
       None if live_evictions else self.evictions[:, rows],
       odom_poses=None if self.odom_poses is None else self.odom_poses[:, rows],
       detach_residual=detach_residual,
+      frozen_parent=(
+        (self.parent_actions[:, rows], self.reset_conf[:, rows])
+        if self.core.arm == "reset-residual"
+        else None
+      ),
     )
 
   def replay_block(
@@ -503,6 +528,7 @@ class BlindAuxPPO(PPO):
     *,
     odom_poses: torch.Tensor | None = None,
     detach_residual: bool = False,
+    frozen_parent: tuple[torch.Tensor, torch.Tensor] | None = None,
   ):
     core = self.core
     raw = observation(obs, "actor")
@@ -514,7 +540,15 @@ class BlindAuxPPO(PPO):
     h = raw[..., :0]
     if core.recurrent:
       gru_input = core.estimator_normalizer(raw) if core.arm in DETACHED else normalized
-      if core.arm == "staged":
+      if core.arm == "reset-residual":
+        hidden = state["h"]
+        outputs = []
+        for step, sensor in enumerate(core.input_encoder(gru_input)):
+          output = core.residual_cell(sensor, hidden)
+          outputs.append(output)
+          hidden = torch.where(dones[step].bool(), 0.0, output)
+        h = torch.stack(outputs)
+      elif core.arm == "staged":
         # Packed cuDNN recurrent math differs from the single-step kernel.
         # The staged hard decoder can amplify even small hidden-state drift.
         hidden = state["h"].unsqueeze(0)
@@ -526,6 +560,9 @@ class BlindAuxPPO(PPO):
         h = torch.stack(outputs)
       else:
         h = padded_gru(core.gru, gru_input, dones, state["h"])
+    if frozen_parent is not None:
+      parent, conf = frozen_parent
+      return parent + core.motor_residual(h, prop, conf), h
     slow = None
     if core.memory_mode is not None:
       if core.graft is None:
@@ -660,13 +697,15 @@ class BlindAuxPPO(PPO):
     """Reset the action distribution and Adam moments for on-policy fine-tuning."""
     self.blind_actor.distribution.std_param.fill_(0.20)
     self.actor_optimizer.state.clear()
-    self._configure_staged_trunk_group(split=True)
+    if self.core.arm == "staged":
+      self._configure_staged_trunk_group(split=True)
+    scratch = self.core.arm in ("blind", "phys-future")
     self.staged_ppo_started = True
     self.adapt_actor_normalizer = False
     self.ppo_kl_limit = self.options.ppo_kl_limit or 0.02
-    self.actor_lr_max = self.options.actor_lr_max or 3e-5
+    self.actor_lr_max = self.options.actor_lr_max or (1e-4 if scratch else 3e-5)
     self.critic_optimizer.param_groups[0]["lr"] = self.options.critic_lr or 3e-4
-    self._set_learning_rate(self.options.actor_lr or 1e-5)
+    self._set_learning_rate(self.options.actor_lr or (3e-5 if scratch else 1e-5))
 
   @torch.no_grad()
   def _rollout_action_kl(self) -> float:
@@ -778,6 +817,8 @@ class BlindAuxPPO(PPO):
     params = []
     if self.core.recurrent and self.core.arm not in DETACHED:
       params.extend(self.core.gru.parameters())
+    if self.core.arm == "reset-residual":
+      params.extend(self.core.input_encoder.parameters())
     if self.core.memory_mode is not None:
       params.extend(self.core.memory.chunk_encoder.parameters())
     return [p for p in params if p.requires_grad]
@@ -796,7 +837,8 @@ class BlindAuxPPO(PPO):
       "g_cos": float(cosine),
     }
     if self.options.aux_grad_cap:
-      return min(0.1, 0.30 * float(p_norm / (a_norm + 1e-8)))
+      cap = 0.25 if self.options.blind_dagger else 0.30
+      return min(0.1, cap * float(p_norm / (a_norm + 1e-8)))
     return self.options.aux_weight
 
   def _critic_step(self, rows: slice) -> torch.Tensor:
@@ -1069,7 +1111,7 @@ class BlindAuxPPO(PPO):
         loaded_dict = {**loaded_dict, "optimizer_state_dict": actor}
       self.critic_optimizer.load_state_dict(critic)
     result = super().load(loaded_dict, load_cfg, strict)
-    if self.staged_ppo_started:
+    if self.staged_ppo_started and self.core.arm == "staged":
       self.ppo_kl_limit = self.ppo_kl_limit or 0.02
       self.adapt_actor_normalizer = False
       self.actor_optimizer.param_groups[1]["lr_scale"] = (
@@ -1105,6 +1147,11 @@ class BlindTrackingRunner(MjlabOnPolicyRunner):
       init_at_random_ep_len=init_at_random_ep_len
       and not self.blind_algorithm.options.full,
     )
+
+  def save_dagger_stage(self, path: Path, infos: dict) -> None:
+    """Pair the resumable checkpoint and its unassisted sensor-only actor."""
+    self.save(str(path), infos)
+    export_actor(self.blind_algorithm.core, path.with_name(f"{path.stem}_actor.pt"))
 
   def export_policy_to_jit(self, path: str, filename: str = "policy.pt") -> None:
     export_actor(self.blind_algorithm.core, Path(path) / filename)

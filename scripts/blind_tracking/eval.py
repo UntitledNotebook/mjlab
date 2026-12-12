@@ -20,6 +20,7 @@ from mjlab.tasks.blind_tracking.bayes import BayesEmission
 from mjlab.tasks.blind_tracking.env_cfg import TASKS, make_env_cfg
 from mjlab.tasks.blind_tracking.evaluation import (
   SUITE_VERSION,
+  MotionDiagnostics,
   Trial,
   apply_noise,
   clip_direction,
@@ -58,6 +59,12 @@ def parse_args():
   parser = argparse.ArgumentParser(description=__doc__)
   parser.add_argument("task", choices=TASKS)
   parser.add_argument("--run", type=Path, required=True)
+  parser.add_argument(
+    "--checkpoint",
+    default="final",
+    help="Checkpoint stem in the run, e.g. pre_ppo for the saved DAgger actor",
+  )
+  parser.add_argument("--motion-diagnostics", action="store_true")
   parser.add_argument("--suite", choices=("dev", "fresh"), default="dev")
   parser.add_argument("--draws", type=Path)
   parser.add_argument("--intervention", choices=INTERVENTIONS, default="none")
@@ -120,7 +127,7 @@ def make_eval_env(args, arm, path, trials: list[Trial], seed: int):
 
 def localization(core, aux, hidden, state, last_frame):
   arm = core.arm
-  if arm == "reset-moe":
+  if arm in ("reset-moe", "reset-residual"):
     return state["clip"], state["frame"]
   if arm in ("explicit", "hybrid"):
     clip, phase = core.coordinates(hidden)
@@ -206,6 +213,7 @@ def simulate(args, model, aux, export, path, trials, seed, bayes=None):
   remaining = final - start
   rsi = trials[0].condition.startswith("RSI")
   horizon = 32 if args.quick else (750 if rsi else int(remaining.max()))
+  movement = MotionDiagnostics(cmd, horizon) if args.motion_diagnostics else None
   alive = torch.ones_like(clip, dtype=torch.bool)
   ended_at = torch.zeros_like(clip)
   outcome = torch.zeros_like(clip)
@@ -240,6 +248,7 @@ def simulate(args, model, aux, export, path, trials, seed, bayes=None):
         stage,
         intervention=selected,
         offset=args.offset_frames,
+        reset_conf=state.get("reset_conf"),
       )
     else:
       action, export_state = export.step(x, export_state)
@@ -277,6 +286,8 @@ def simulate(args, model, aux, export, path, trials, seed, bayes=None):
     pos = error["body_pos"].mean(-1)
     rot = error["body_rot"].mean(-1)
     finite = alive & pos.isfinite() & rot.isfinite() & ~terms.get_term("nonfinite")
+    if movement is not None:
+      movement.record(step, finite)
     pos_errors[:, step] = torch.where(finite, pos, 0.0)
     rot_errors[:, step] = torch.where(finite, rot, 0.0)
     samples += finite
@@ -314,12 +325,14 @@ def simulate(args, model, aux, export, path, trials, seed, bayes=None):
     .tolist()
   )
   odom = odom_summary(snapshots)
+  motion_rows = movement.rows() if movement is not None else None
   rows = []
   for index, (trial, score) in enumerate(zip(trials, scores, strict=True)):
     code, elapsed, count, last, progress, pos, rot, pushed, coverage = score
     rows.append(
       {
         **trial.__dict__,
+        **(motion_rows[index] if motion_rows else {}),
         "outcome": ("", "fail", "end", "horizon")[int(code)],
         "elapsed_steps": int(elapsed),
         "samples": int(count),
@@ -455,7 +468,7 @@ def main() -> None:
   motion_file = args.motion_file or run["motion"]["path"]
   source = motion_digests(motion_file)
   validate_motions(source, run["motion"])
-  checkpoint = torch.load(args.run / "final.pt", weights_only=True)
+  checkpoint = torch.load(args.run / f"{args.checkpoint}.pt", weights_only=True)
   options = BlindOptions(**run["options"])
   options.match_checkpoint_hierarchy(checkpoint)
   model = BlindActor(options).cuda().eval()
@@ -468,19 +481,21 @@ def main() -> None:
       40 if core.include_nav else 36,
       core.memory_mode is not None,
       hierarchy_nonlinear=options.hierarchy_nonlinear,
+      blind_aux=options.blind_aux,
     )
     .cuda()
     .eval()
   )
   aux.load_state_dict(checkpoint["aux_state_dict"])
   shift = f"{args.offset_frames:+d}" if args.intervention == "phase-shift" else ""
+  tag = "" if args.checkpoint == "final" else f"-{args.checkpoint}"
   out = args.run / (
-    f"eval-{args.suite}-{args.intervention}{shift}{'-quick' if args.quick else ''}"
+    f"eval-{args.suite}-{args.intervention}{shift}{tag}{'-quick' if args.quick else ''}"
   )
   out.mkdir(parents=True, exist_ok=True)
   export = None
   if core.arm not in ORACLES:
-    actor_path = args.run / "actor.pt"
+    actor_path = args.run / (f"{args.checkpoint}_actor.pt" if tag else "actor.pt")
     if args.reexport_actor:
       with tempfile.TemporaryDirectory(dir=args.run) as folder:
         rebuilt = Path(folder) / actor_path.name
@@ -595,6 +610,7 @@ def main() -> None:
     "task": args.task,
     "arm": core.arm,
     "training_seed": run["seed"],
+    "checkpoint": args.checkpoint,
     "suite": args.suite,
     "intervention": args.intervention,
     "quick": args.quick,

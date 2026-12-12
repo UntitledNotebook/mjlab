@@ -22,6 +22,7 @@ from mjlab.tasks.blind_tracking.policy import (
   export_actor,
 )
 from mjlab.tasks.blind_tracking.rl import BlindActor, BlindOptions, observation
+from mjlab.utils.torch import configure_torch_backends
 
 
 @pytest.mark.parametrize(
@@ -82,7 +83,8 @@ def test_memory_export_buffers_do_not_add_checkpoint_keys(mode):
 
 
 @pytest.mark.parametrize(
-  "arm", ("blind", "hybrid", "detached", "staged", "mem-odom", "reset-moe")
+  "arm",
+  ("blind", "hybrid", "detached", "staged", "mem-odom", "reset-moe", "reset-residual"),
 )
 def test_export_metadata_poison_and_causal_invariance(arm, tmp_path):
   torch.manual_seed(68)
@@ -327,3 +329,86 @@ def test_eval_draws_are_keyed_to_trial_not_execution_order():
   fresh = make_draws("fresh", [1500] * 9, quick=False)
   assert fresh["seed"] != draws["seed"]
   assert fresh["trials"] != draws["trials"]
+
+
+@pytest.mark.parametrize("full", (False, True))
+@torch.no_grad()
+def test_reset_residual_parent_confidence_and_portable_export(tmp_path, full):
+  configure_torch_backends(allow_tf32=False)
+  torch.manual_seed(345)
+  parent = PolicyCore("reset-moe", full).eval()
+  core = PolicyCore("reset-residual", full).eval()
+  core.load_reset_parent(parent)
+  assert all(
+    name.startswith(("gru.", "input_encoder.", "residual_head.")) == param.requires_grad
+    for name, param in core.named_parameters()
+  )
+  history = torch.randn(16, 5, 93) * 0.1
+  history[..., 2] -= 1
+  resets = torch.zeros(16, 5, dtype=torch.bool)
+  resets[0] = resets[12] = True
+  resets[2, 1] = True
+  resets[7, ::2] = True
+  x0 = history[0]
+  initial = core.initial(x0)
+  expected = parent.step(x0, parent.initial(x0), x0[:, :0])[0]
+  assert torch.equal(core.step(x0, initial, x0[:, :0])[0], expected)
+  core.residual_head[2].get_parameter("weight").normal_(std=0.025)
+  core.residual_scale.uniform_(0.05, 2.0)
+  path = tmp_path / "actor.pt"
+  export_actor(core, path)
+  with zipfile.ZipFile(path) as archive:
+    for name in archive.namelist():
+      if name.endswith(".py"):
+        code = archive.read(name)
+        assert b'"cpu"' not in code and b"'cpu'" not in code
+  cpu = []
+  for backend in ("cpu", "cuda") if torch.cuda.is_available() else ("cpu",):
+    device = torch.device(backend)
+    deploy = torch.jit.load(str(path), map_location=device).eval()
+    core.to(device)
+    parent.to(device)
+    live = core.initial(x0.to(device))
+    base = parent.initial(x0.to(device))
+    state = deploy.init_state(5, device)
+    assert set(state) == {*base, "h", "reset_conf", "reset_margin"}
+    for i, raw in enumerate(history.to(device)):
+      done = resets[i].to(device)
+      before = core.reset_state(live, done)
+      assert not before["h"][done].any()
+      action, _, _, live, _ = core.step(raw, before, raw[:, :0])
+      zero = core.step(raw, before, raw[:, :0], "zero-residual")[0]
+      original, _, _, base, _ = parent.step(
+        raw, parent.reset_state(base, done), raw[:, :0]
+      )
+      assert torch.equal(zero, original)
+      assert (action - zero).abs().le(core.residual_scale + 1e-6).all()
+      assert not torch.equal(action, zero)
+      for key in ("reset_conf", "reset_margin"):
+        assert torch.equal(live[key][~done], before[key][~done])
+      torch.testing.assert_close(
+        live["reset_conf"][:, :1], (live["reset_margin"] / 5).tanh()
+      )
+      emitted, state = deploy.step(raw, core.reset_state(state, done))
+      torch.testing.assert_close(emitted, action, rtol=0, atol=0)
+      torch.testing.assert_close(state, live, rtol=0, atol=0)
+      if backend == "cpu":
+        cpu.append(emitted)
+      else:
+        torch.testing.assert_close(emitted.cpu(), cpu[i], rtol=0, atol=1e-6)
+
+
+@torch.no_grad()
+def test_confidence_is_computed_only_on_reset_rows():
+  core = PolicyCore("reset-residual", False)
+  calls = []
+  core.reset_estimator.net.register_forward_hook(
+    lambda _module, inputs, _output: calls.append(len(inputs[0]))
+  )
+  x = torch.randn(4, 93)
+  state = core.initial(x)
+  for i in range(12):
+    if i == 5:
+      state = core.reset_state(state, torch.tensor([False, True, False, False]))
+    _, _, _, state, _ = core.step(x, state, x[:, :0])
+  assert calls == [4, 1]

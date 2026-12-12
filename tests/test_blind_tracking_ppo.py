@@ -40,9 +40,11 @@ from mjlab.tasks.blind_tracking.rl import (
   zero_participation,
 )
 from mjlab.tasks.blind_tracking.staged import (
+  BlindDagger,
   EpisodeJitter,
   StagedTraining,
   TrainingPhase,
+  blind_phase,
   configure_staged_parameters,
   oracle_probability,
   rollout_action,
@@ -51,14 +53,14 @@ from mjlab.tasks.blind_tracking.staged import (
 from mjlab.tasks.blind_tracking.targets import hierarchical_loss
 
 
-def runner(task, arm="hybrid", steps=4, teacher_geometry=False):
+def runner(task, arm="hybrid", steps=4, teacher_geometry=False, **options):
   cfg = make_env_cfg(
     task, arm, dr=False, noise=False, jitter=False, teacher_geometry=teacher_geometry
   )
   cfg.scene.num_envs = 8
   device = get_test_device()
   wrapper = RslRlVecEnvWrapper(ManagerBasedRlEnv(cfg, device=device))
-  rl_cfg = make_runner_cfg(BlindOptions(arm, task == FULL_TASK))
+  rl_cfg = make_runner_cfg(BlindOptions(arm, task == FULL_TASK, **options))
   rl_cfg.num_steps_per_env = steps
   rl_cfg.algorithm.num_learning_epochs = 1
   return BlindTrackingRunner(wrapper, asdict(rl_cfg), device=device)
@@ -677,3 +679,121 @@ def test_staged_auxiliary_weight_caps_shared_gradients(synthetic_motion):  # noq
   assert alg.last_grad_metrics["g_cos"] == pytest.approx(-1, abs=1e-5)
   assert alg.grad_weight(main, main) == pytest.approx(0.1)
   trainer.env.close()
+
+
+@pytest.mark.parametrize("residual", (False, True))
+def test_blind_dagger_schedule(residual):
+  phases = [blind_phase(i, 100, residual) for i in range(100)]
+  assert phases.count(TrainingPhase.CALIBRATION) == 10
+  assert phases.count(TrainingPhase.MIXED_DAGGER) == (0 if residual else 30)
+  assert phases.count(TrainingPhase.STUDENT_DAGGER) == (80 if residual else 50)
+  assert phases.count(TrainingPhase.PPO) == 10
+
+
+@torch.no_grad()
+def test_episode_mixing_persists_across_cuts(synthetic_motion):  # noqa: F811
+  trainer = runner(
+    EXCERPT_TASK, "blind", steps=2, teacher_geometry=True, blind_dagger=True
+  )
+  alg = trainer.blind_algorithm
+  teacher = BlindActor(BlindOptions("t0")).to(trainer.device).requires_grad_(False)
+  wrong = BlindActor(BlindOptions("moe-t1")).to(trainer.device)
+  with pytest.raises(ValueError, match="T0"):
+    BlindDagger(alg, wrong, 100, 17)
+  sup = BlindDagger(alg, teacher, 100, 17)
+  assert sup.probability(9) == 1 and sup.probability(10) == 0.5
+  assert sup.probability(39) == sup.probability(40) == 0
+  obs = trainer.env.get_observations()
+  done = torch.zeros(8, dtype=torch.bool, device=trainer.device)
+  for _ in range(2):
+    action = sup.collect_action(obs, 1.0)
+    torch.testing.assert_close(action, sup.labels[alg.storage.step])
+    alg.process_env_step(obs, done.float(), done, {})
+    sup.reset(done)
+  rng = sup.rng.get_state()
+  alg.storage.clear()
+  sup.collect_action(obs, 0.0)
+  assert sup.mixing.all()
+  assert torch.equal(rng, sup.rng.get_state())
+  done[::2] = True
+  alg.process_env_step(obs, done.float(), done, {})
+  sup.reset(done)
+  action = sup.collect_action(obs, 0.0)
+  assert torch.equal(sup.mixing, ~done)
+  params = alg.transition.distribution_params
+  assert params is not None
+  assert torch.equal(action[done], params[0][done])
+  assert torch.equal(action[~done], sup.labels[1, ~done])
+  sup.restart()
+  assert not sup.mixing.any() and not teacher.state and not alg.blind_actor.state
+  trainer.env.close()
+
+
+@pytest.mark.parametrize("arm", ("blind", "reset-residual"))
+@pytest.mark.usefixtures("synthetic_motion")
+def test_blind_dagger_learning_checkpoint_and_polish(arm, tmp_path):
+  residual = arm == "reset-residual"
+  trainer = runner(
+    EXCERPT_TASK,
+    arm,
+    steps=3,
+    teacher_geometry=True,
+    blind_dagger=True,
+    blind_aux=residual,
+    aux_grad_cap=residual,
+  )
+  alg, env = trainer.blind_algorithm, trainer.env
+  teacher = BlindActor(BlindOptions("t0")).to(trainer.device).requires_grad_(False)
+  source = (
+    BlindActor(BlindOptions("reset-moe")).to(trainer.device) if residual else None
+  )
+  sup = BlindDagger(alg, teacher, 10, 71, source)
+  frozen = {k: v.clone() for k, v in source.core.state_dict().items()} if source else {}
+  for iteration in (0, 8):
+    alg.completed_updates = iteration
+    phase = blind_phase(iteration, 10, residual)
+    sup.restart()
+    obs, _ = env.reset()
+    with torch.no_grad():
+      for step in range(3):
+        x = observation(obs, "actor")
+        target = teacher.core.step(
+          x, teacher.state or teacher.core.initial(x), observation(obs, "geometry")
+        )[0]
+        action = sup.collect_action(obs, sup.probability(iteration))
+        assert torch.equal(sup.labels[step], target)
+        if residual and iteration == 0:
+          assert torch.equal(action, alg.parent_actions[step])
+        obs, reward, done, extras = env.step(action)
+        alg.process_env_step(obs, reward, done, extras)
+        sup.reset(done)
+      if sup.warm_critic():
+        alg.compute_returns(obs)
+    metrics = sup.update(phase)
+    assert alg.storage.step == 0
+    if iteration:
+      assert metrics["gru_imitation_grad"] > 0
+      assert metrics["critic_warmup_loss"] > 0
+      assert not sup.assisted.any()
+    if residual:
+      assert torch.equal(alg.core.residual_scale, sup.label_stats.std.clamp_min(0.05))
+  assert sup.label_stats.count == 24
+  path = tmp_path / "pre_ppo.pt"
+  trainer.save_dagger_stage(path, {"blind_dagger": sup.state_dict()})
+  assert path.is_file() and (tmp_path / "pre_ppo_actor.pt").is_file()
+  old = deepcopy(sup.label_stats.state_dict())
+  sup.label_stats.std.zero_()
+  info = trainer.load(str(path), map_location=trainer.device)
+  sup.load_state_dict(info["blind_dagger"])
+  torch.testing.assert_close(old, sup.label_stats.state_dict(), atol=0, rtol=0)
+  alg.begin_staged_ppo()
+  assert alg.learning_rate == (1e-5 if residual else 3e-5)
+  assert not alg.actor_optimizer.state and alg.critic_optimizer.state
+  assert not alg.adapt_actor_normalizer
+  sup.restart()
+  env.reset()
+  collect(trainer)
+  assert alg.update()["accepted_kl"] <= 0.02
+  for k, value in frozen.items():
+    assert torch.equal(value, alg.core.state_dict()[k])
+  env.close()

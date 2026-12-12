@@ -172,8 +172,11 @@ class AuxiliaryHeads(nn.Module):
     memory: bool,
     *,
     hierarchy_nonlinear: bool = True,
+    blind_aux: bool = False,
   ):
     super().__init__()
+    if blind_aux:
+      arm = "phys-future"
     self.arm = arm
     self.memory = memory
     if arm in ("clip-head", "clip-phase"):
