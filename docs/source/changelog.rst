@@ -43,6 +43,9 @@ Added
   to add poses 16 and 24 frames ahead or ``short-control`` to repeat the 4- and
   8-frame inputs. Continuations can decay the actor learning rate with
   ``--actor-lr-end`` and report jump exposure by peak and reset source.
+- Added full-parameter PPO fine-tuning for distilled nine-clip MoE-T1 policies.
+  Use ``--moe-stage warm`` to fit the critic, then resume ``warm.pt`` with
+  ``--moe-stage ppo`` or ``--moe-stage anchor`` for a decaying T0 imitation loss.
 
 Fixed
 ^^^^^

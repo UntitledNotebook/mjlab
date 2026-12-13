@@ -2,6 +2,7 @@
 
 import hashlib
 import math
+import statistics
 from copy import deepcopy
 from dataclasses import dataclass, field
 from itertools import chain
@@ -78,6 +79,32 @@ class BlindOptions:
   pose_tag_dim: int = 20
   freeze_odometer: bool = False
   reset_refine: str = "none"
+  moe_stage: str | None = None
+  moe_updates: int = 0
+  entropy_coef: float | None = None
+  init_action_std: float | None = None
+  action_std_min: float | None = None
+  action_std_max: float | None = None
+  anchor_grad_target: float = 0.20
+  anchor_grad_cap: float = 0.30
+  anchor_decay_frac: float = 0.80
+
+  def __post_init__(self) -> None:
+    if self.moe_stage is None:
+      return
+    self.freeze_actor_normalizer = True
+    self.aux_weight = 0.0
+    self.critic_lr = self.critic_lr or 3e-4
+    if self.moe_stage == "warm":
+      self.init_action_std = self.init_action_std or 0.15
+      self.ppo_kl_limit = None
+    else:
+      self.actor_lr = self.actor_lr or 3e-6
+      self.actor_lr_max = self.actor_lr_max or self.actor_lr
+      self.actor_lr_end = self.actor_lr_end or 1e-6
+      self.ppo_kl_limit = self.ppo_kl_limit or 0.020
+      self.action_std_min = self.action_std_min or 0.12
+      self.action_std_max = self.action_std_max or 0.30
 
   def validate_preview(self, checkpoint: dict) -> None:
     if checkpoint.get("t0_preview", "none") != self.t0_preview:
@@ -113,7 +140,8 @@ def make_runner_cfg(options: BlindOptions) -> BlindRunnerCfg:
     blind=options,
     algorithm=RslRlPpoAlgorithmCfg(
       class_name="mjlab.tasks.blind_tracking.rl:BlindAuxPPO",
-      entropy_coef=0.005,
+      entropy_coef=0.005 if options.entropy_coef is None else options.entropy_coef,
+      use_clipped_value_loss=options.moe_stage != "warm",
     ),
   )
 
@@ -220,6 +248,18 @@ def rank_mean(x: torch.Tensor) -> torch.Tensor:
   return x
 
 
+@torch.no_grad()
+def population_moments(x: torch.Tensor):
+  """Reduce rows globally before forming per-column population variances."""
+  rows = x.reshape(-1, x.shape[-1]).double()
+  totals = torch.cat((rows.sum(0), rows.square().sum(0), rows.new_tensor([len(rows)])))
+  if dist.is_initialized():
+    dist.all_reduce(totals)
+  count = totals[-1]
+  mean, second = (totals[:-1] / count).chunk(2)
+  return count, mean, second, (second - mean.square()).clamp_min(0)
+
+
 def gradients(loss: torch.Tensor, parameters: list[nn.Parameter]) -> torch.Tensor:
   derivatives = torch.autograd.grad(
     loss, parameters, retain_graph=True, allow_unused=True
@@ -273,7 +313,8 @@ class BlindAuxPPO(PPO):
     actor = BlindActor(options).to(device)
     critic = BlindCritic(obs["critic"].shape[-1]).to(device)
     replay_inputs = obs.exclude("aux_targets")
-    if options.blind_dagger:
+    self.exclude_geometry = options.blind_dagger or options.moe_stage == "anchor"
+    if self.exclude_geometry:
       # T0 consumes geometry live. Only its mean labels enter student replay.
       replay_inputs = replay_inputs.exclude("geometry")
     storage = RolloutStorage(
@@ -358,6 +399,9 @@ class BlindAuxPPO(PPO):
       self.actor_parameters, lr=self.learning_rate
     )
     self.optimizer = self.actor_optimizer
+    if options.moe_stage == "warm":
+      actor.requires_grad_(False)
+      self.use_clipped_value_loss = False
     self.critic_optimizer = torch.optim.Adam(
       self.value_parameters, lr=options.critic_lr or default_lr
     )
@@ -404,6 +448,19 @@ class BlindAuxPPO(PPO):
     self.rollback_count = 0
     self.zero_accept_streak = 0
     self.polish_updates = 0
+    self.moe_start = 0
+    self.warm_stage_meta: dict = {}
+    self.std_bound_hits = 0
+    self.anchor_teacher: BlindActor | None = None
+    self.anchor_lambda0: float | None = None
+    self.anchor_metrics: list[torch.Tensor] = []
+    self.label_stats_source: str | None = None
+    self.label_stats: dict = {}
+    if options.moe_stage == "anchor":
+      self.anchor_labels = torch.empty_like(storage.actions)
+      self.mean_params = [
+        p for p in self.actor_parameters if p is not actor.distribution.std_param
+      ]
     self.last_grad_metrics: dict[str, float] = {}
     self.bayes = (
       BayesEmission(self.core.seconds).to(device) if arm == "staged" else None
@@ -428,7 +485,11 @@ class BlindAuxPPO(PPO):
     self, obs: TensorDict, phase_offset: torch.Tensor | None = None
   ) -> torch.Tensor:
     # Simulator observations can alias tensors mutated in auto-reset.
-    saved = (obs.exclude("geometry") if self.options.blind_dagger else obs).clone()
+    saved = (obs.exclude("geometry") if self.exclude_geometry else obs).clone()
+    if self.anchor_active:
+      assert self.anchor_teacher is not None
+      with torch.no_grad():
+        self.anchor_labels[self.storage.step].copy_(self.anchor_teacher(obs))
     if phase_offset is not None:
       frame = observation(saved, "reference")[:, 1]
       frame.add_(phase_offset).clamp_(0, self.core.scope_frames - 1)
@@ -507,7 +568,7 @@ class BlindAuxPPO(PPO):
       self.core.geometry_normalizer.accumulate(observation(obs, "geometry"))
     if self.adapt_actor_normalizer and self.core.arm in DETACHED:
       self.core.estimator_normalizer.accumulate(x)
-    if self.ppo_kl_limit is not None:
+    if self.ppo_kl_limit is not None or self.options.moe_stage == "warm":
       return
     if "aux_targets" in obs:
       self.aux.physical_stats.accumulate(
@@ -541,8 +602,13 @@ class BlindAuxPPO(PPO):
     self.blind_actor.reset(dones)
     if self.latent_teacher is not None:
       self.latent_teacher.reset(dones)
+    if self.anchor_active:
+      assert self.anchor_teacher is not None
+      self.anchor_teacher.reset(dones)
     if self.storage.step == self.storage.num_transitions_per_env:
-      self.last_obs = obs.clone()
+      self.last_obs = (
+        obs.exclude("geometry") if self.exclude_geometry else obs
+      ).clone()
 
   def blocks(self):
     width = self.storage.num_envs // self.num_mini_batches
@@ -938,18 +1004,142 @@ class BlindAuxPPO(PPO):
     )
     return loss.detach()
 
-  def _actor_step(self, rows: slice, parameters: list[nn.Parameter], first: bool):
+  def _warm_update(self) -> dict[str, float]:
     st = self.storage
-    mean, h = self.replay(rows)
+    returns = st.returns.double()
+    residual = st.values.double() - returns
+    _, mean, second, var = population_moments(torch.cat((returns, residual), -1))
+    metrics = {
+      "critic_pre_ev": float(1 - var[1] / var[0].clamp_min(1e-12)),
+      "critic_pre_mse": float(second[1]),
+      "critic_pre_bias": float(mean[1]),
+      "return_mean": float(mean[0]),
+      "return_std": float(var[0].sqrt()),
+    }
+    losses = [
+      self._critic_step(rows)
+      for _ in range(self.num_learning_epochs)
+      for rows in self.blocks()
+    ]
+    metrics["value"] = float(rank_mean(torch.stack(losses).mean()))
+    self.commit()
+    st.clear()
+    self.completed_updates += 1
+    return metrics
+
+  def _surrogate(self, rows: slice, mean: torch.Tensor) -> torch.Tensor:
+    st = self.storage
     ratio = self._ratio(st.actions[:, rows], mean, rows)
-    current = self.blind_actor.distribution
     advantage = st.advantages[:, rows, 0]
     if self.normalize_advantage_per_mini_batch:
       advantage = (advantage - advantage.mean()) / (advantage.std() + 1e-8)
-    policy = -torch.minimum(
+    return -torch.minimum(
       ratio * advantage,
       ratio.clamp(1 - self.clip_param, 1 + self.clip_param) * advantage,
     ).mean()
+
+  @property
+  def anchor_active(self) -> bool:
+    return (
+      self.options.moe_stage == "anchor"
+      and self.polish_updates < self.anchor_duration
+      and self.anchor_lambda0 != 0.0
+    )
+
+  @property
+  def anchor_duration(self) -> int:
+    return round(self.options.anchor_decay_frac * self.options.moe_updates)
+
+  @property
+  def anchor_weight_sched(self) -> float:
+    if not self.anchor_active:
+      return 0.0
+    assert self.anchor_lambda0 is not None
+    angle = math.pi * self.polish_updates / self.anchor_duration
+    return self.anchor_lambda0 * (1 + math.cos(angle)) / 2
+
+  def _anchor_gradients(self, rows: slice, mean: torch.Tensor, policy: torch.Tensor):
+    error = (mean - self.anchor_labels[:, rows]) / (self.label_stats["std"] + 1e-4)
+    imitation = F.smooth_l1_loss(error, torch.zeros_like(error))
+    gp = gradients(policy, self.mean_params)
+    gi = gradients(imitation, self.mean_params)
+    p, i = gp.norm(), gi.norm()
+    cosine = (gp @ gi) / (p * i).clamp_min(1e-8)
+    return imitation, p, i, cosine
+
+  def _calibrate_anchor(self) -> None:
+    if not self.label_stats:
+      count, _, _, var = population_moments(self.anchor_labels)
+      self.label_stats = {"std": var.sqrt().float(), "count": count}
+      self.label_stats_source = "first_rollout_t0"
+    # All blocks must see the collection weights, before any Adam step.
+    ratios = []
+    for rows in self.blocks():
+      mean, _ = self.replay(rows)
+      policy = self._surrogate(rows, mean)
+      _, p, i, _ = self._anchor_gradients(rows, mean, policy)
+      ratios.append(float(p / (i + 1e-8)))
+    self.anchor_lambda0 = min(
+      16.0, self.options.anchor_grad_target * statistics.median(ratios)
+    )
+
+  def _anchor_loss(self, rows: slice, mean: torch.Tensor, policy: torch.Tensor):
+    imitation, p, i, cosine = self._anchor_gradients(rows, mean, policy)
+    scheduled = self.anchor_weight_sched
+    cap = self.options.anchor_grad_cap * p / (i + 1e-8)
+    weight = cap.clamp_max(scheduled).detach()
+    self.anchor_metrics.append(
+      torch.stack(
+        (
+          imitation.detach(),
+          weight,
+          (cap < scheduled).float(),
+          p,
+          i,
+          weight * i / p.clamp_min(1e-8),
+          cosine,
+        )
+      )
+    )
+    return weight * imitation
+
+  def _anchor_summary(self, accepted: int) -> dict[str, float]:
+    names = (
+      "imitation",
+      "imitation_weight",
+      "anchor_cap_frac",
+      "g_ppo_norm",
+      "g_imit_norm",
+      "g_weighted_ratio",
+      "g_cos",
+    )
+    metrics: dict[str, float] = {name: 0.0 for name in names}
+    metrics["anchor_lambda0"] = self.anchor_lambda0 or 0.0
+    metrics["anchor_weight_sched"] = self.anchor_weight_sched
+    metrics["g_weighted_ratio_max"] = 0.0
+    if self.anchor_metrics:
+      rows = rank_mean(torch.stack(self.anchor_metrics))
+      metrics.update(zip(names, rows.mean(0).tolist(), strict=True))
+      metrics["g_weighted_ratio_max"] = float(rows[:, 5].max())
+      rejected = rows[accepted * self.num_mini_batches :]
+      if len(rejected):
+        for key, value in zip(names, rejected.mean(0).tolist(), strict=True):
+          metrics[f"rejected_{key}"] = value
+    if self.label_stats:
+      std = self.label_stats["std"]
+      metrics.update(
+        label_count=float(self.label_stats["count"]),
+        label_std_min=float(std.min()),
+        label_std_mean=float(std.mean()),
+        label_std_max=float(std.max()),
+      )
+    return metrics
+
+  def _actor_step(self, rows: slice, parameters: list[nn.Parameter], first: bool):
+    st = self.storage
+    mean, h = self.replay(rows)
+    policy = self._surrogate(rows, mean)
+    current = self.blind_actor.distribution
     entropy = current.entropy.mean()
     with torch.no_grad():
       assert st.distribution_params is not None
@@ -966,20 +1156,34 @@ class BlindAuxPPO(PPO):
           self._set_learning_rate(self.learning_rate * 1.5)
     aux = policy.new_zeros(())
     beta = self.options.aux_weight
-    if self.estimator_optimizer is None:
+    if self.estimator_optimizer is None and self.options.moe_stage is None:
       aux = self.auxiliary(rows, h)
       if first or self.options.aux_grad_cap:
         beta = self.grad_weight(policy, aux)
     loss = policy - self.entropy_coef * entropy + beta * aux
+    if self.anchor_active:
+      loss = loss + self._anchor_loss(rows, mean, policy)
     self._optimizer_step(self.actor_optimizer, parameters, loss)
-    if self.staged_ppo_started and self.polish_updates < 10:
+    if self.options.moe_stage in ("ppo", "anchor"):
+      lo, hi = self.options.action_std_min, self.options.action_std_max
+      assert lo is not None and hi is not None
+      with torch.no_grad():
+        std = current.std_param.clamp_(lo, hi)
+        self.std_bound_hits += int(((std == lo) | (std == hi)).sum())
+    elif self.staged_ppo_started and self.polish_updates < 10:
       with torch.no_grad():
         current.std_param.clamp_(0.15, 0.25)
     return torch.stack((policy.detach(), entropy.detach(), aux.detach(), kl))
 
   def update(self) -> dict[str, float]:
+    if self.options.moe_stage == "warm":
+      return self._warm_update()
     self.last_grad_metrics = dict(g_main_norm=0.0, g_aux_norm=0.0, g_cos=0.0)
     ratio_metrics = self.check_ratio()
+    self.std_bound_hits = 0
+    self.anchor_metrics.clear()
+    if self.anchor_active and self.anchor_lambda0 is None:
+      self._calibrate_anchor()
     params = [p for p in self.actor_parameters if p.requires_grad]
     initial = [p.detach().clone() for p in params]
     limit = self.ppo_kl_limit
@@ -1016,6 +1220,19 @@ class BlindAuxPPO(PPO):
       if active and max(proposals) < limit / 4:
         self._set_learning_rate(self.learning_rate * 1.2)
       self.zero_accept_streak = 0 if accepted else self.zero_accept_streak + 1
+      if self.options.moe_stage == "anchor":
+        diagnostics.update(self._anchor_summary(accepted))
+      if self.options.moe_stage:
+        std = self.blind_actor.distribution.std_param.detach()
+        diagnostics.update(
+          std_min=float(std.min()),
+          std_mean=float(std.mean()),
+          std_max=float(std.max()),
+          std_bound_hits=self.std_bound_hits,
+          max_accepted_kl=max(proposals[:accepted], default=0.0),
+          rejected_epochs=len(proposals) - accepted,
+          zero_accept_streak=self.zero_accept_streak,
+        )
       self.polish_updates += 1
       diagnostics.update(
         accepted_kl=accepted_kl,
@@ -1132,6 +1349,19 @@ class BlindAuxPPO(PPO):
 
   def save(self) -> dict:
     data = super().save()
+    if self.options.moe_stage:
+      data.update(
+        moe_stage=self.options.moe_stage,
+        moe_start=self.moe_start,
+        moe_updates=self.options.moe_updates,
+        warm_stage_meta=self.warm_stage_meta,
+      )
+      if self.options.moe_stage == "anchor":
+        data.update(
+          anchor_lambda0=self.anchor_lambda0,
+          label_stats=self.label_stats,
+          label_stats_source=self.label_stats_source,
+        )
     data.update(
       t0_preview=self.core.t0_preview,
       critic_optimizer_state_dict=self.critic_optimizer.state_dict(),
@@ -1157,6 +1387,48 @@ class BlindAuxPPO(PPO):
       else None,
     )
     return data
+
+  @torch.no_grad()
+  def _load_moe(self, data: dict, restore: bool) -> None:
+    stage = self.options.moe_stage
+    if self.anchor_teacher is not None:
+      self.anchor_teacher.reset()
+    if restore:
+      if data.get("moe_stage") != stage:
+        raise ValueError("Interrupted resume requires the original MoE stage")
+      self.moe_start = data["moe_start"]
+      self.options.moe_updates = data["moe_updates"]
+      self.warm_stage_meta = data["warm_stage_meta"]
+      if stage == "anchor":
+        self.anchor_lambda0 = data["anchor_lambda0"]
+        self.label_stats = data["label_stats"]
+        self.label_stats_source = data["label_stats_source"]
+      return
+
+    self.moe_start = self.completed_updates
+    if stage == "warm":
+      for key, value in self.blind_actor.state_dict().items():
+        if not torch.equal(value, data["actor_state_dict"][key].to(value.device)):
+          raise ValueError(f"MoE parent mismatch at {key}")
+      assert self.options.init_action_std is not None
+      self.blind_actor.distribution.std_param.fill_(self.options.init_action_std)
+      ranks = data.get("infos", {}).get("ranks")
+      if ranks and "label_stats" in ranks[0]:
+        self.warm_stage_meta["label_stats"] = ranks[0]["label_stats"]
+      return
+
+    if (
+      data.get("moe_stage") != "warm"
+      or data["moe_start"] + data["moe_updates"] != self.completed_updates
+    ):
+      raise ValueError("MoE PPO requires a completed warm checkpoint")
+    self.warm_stage_meta = data["warm_stage_meta"]
+    self.critic_optimizer.load_state_dict(data["critic_optimizer_state_dict"])
+    self.critic_optimizer.param_groups[0]["lr"] = self.options.critic_lr
+    if stage == "anchor" and "label_stats" in self.warm_stage_meta:
+      self.label_stats = self.warm_stage_meta["label_stats"]
+      self.label_stats_source = "checkpoint"
+    self.start_lr_decay(self.options.moe_updates)
 
   def _split_legacy_adam(self, adam: dict) -> tuple[dict, dict]:
     # The old first group ended with the critic, even with a separate trunk.
@@ -1223,6 +1495,8 @@ class BlindAuxPPO(PPO):
     self.aux.load_state_dict(loaded_dict["aux_state_dict"], strict=strict)
     self.completed_updates = loaded_dict["completed_updates"]
     self.blind_actor.reset()
+    if self.options.moe_stage:
+      self._load_moe(loaded_dict, restore)
     if not restore:
       return result
     if self.estimator_optimizer is not None and loaded_dict["estimator_optimizer"]:
@@ -1252,6 +1526,11 @@ class BlindTrackingRunner(MjlabOnPolicyRunner):
     """Pair the resumable checkpoint and its unassisted sensor-only actor."""
     self.save(str(path), infos)
     export_actor(self.blind_algorithm.core, path.with_name(f"{path.stem}_actor.pt"))
+
+  def save_atomic(self, path: Path, infos: dict) -> None:
+    temp = path.with_suffix(".tmp")
+    self.save(str(temp), infos)
+    temp.replace(path)
 
   def export_policy_to_jit(self, path: str, filename: str = "policy.pt") -> None:
     export_actor(self.blind_algorithm.core, Path(path) / filename)

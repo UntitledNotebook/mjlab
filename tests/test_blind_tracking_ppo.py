@@ -1,9 +1,13 @@
 """Pre-step capture, recurrent ordering, distributed moments, and resume."""
 
 import json
+import runpy
+import statistics
+import sys
 from copy import deepcopy
 from dataclasses import asdict
 from datetime import timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -37,6 +41,7 @@ from mjlab.tasks.blind_tracking.rl import (
   make_runner_cfg,
   observation,
   padded_gru,
+  population_moments,
   rank_mean,
   zero_participation,
 )
@@ -83,6 +88,229 @@ def collect(trainer):
       obs, reward, dones, extras = env.step(action)
       alg.process_env_step(obs, reward, dones, extras)
     alg.compute_returns(obs)
+
+
+MOE_TRANSITION = {"actor": True, "critic": True, "optimizer": False, "iteration": True}
+
+
+def test_moe_stage_cli(monkeypatch):
+  script = Path(__file__).parents[1] / "scripts/blind_tracking/train.py"
+  parse = runpy.run_path(str(script))["parse_args"]
+  base = [
+    str(script),
+    FULL_TASK,
+    "--budget",
+    "confirm",
+    "--arm",
+    "moe-t1",
+    "--resume",
+    "warm.pt",
+    "--moe-stage",
+    "ppo",
+  ]
+  extra = ["--extra-updates", "20"]
+  for flags in (
+    [],
+    [*extra, "--teacher", "teacher.pt"],
+    [*extra, "--arm", "staged"],
+    [*extra, "--moe-stage", "warm", "--teacher", "teacher.pt"],
+    [*extra, "--moe-stage", "anchor"],
+    [*extra, "--graft", "dual"],
+    [*extra, "--staged-trunk-lr-scale", "1"],
+    [*extra, "--phase-jitter", "episode"],
+    [*extra, "--recipe", "oracle-dagger"],
+  ):
+    monkeypatch.setattr(sys, "argv", base + flags)
+    with pytest.raises(SystemExit):
+      parse()
+  geometry = ["--global-envs", "512", "--steps", "192", "--epochs", "2"]
+  monkeypatch.setattr(sys, "argv", base + extra + geometry)
+  args = parse()
+  assert args.stop_on_stall and args.entropy_coef is None
+  assert (args.global_envs, args.steps, args.epochs) == (512, 192, 2)
+  monkeypatch.setattr(
+    sys, "argv", base + extra + ["--moe-stage", "anchor", "--teacher", "teacher.pt"]
+  )
+  assert parse().anchor_grad_cap == 0.30
+
+
+@pytest.fixture
+def warm_checkpoint(synthetic_motion, tmp_path):  # noqa: F811
+  trainer = runner(FULL_TASK, "moe-t1", moe_stage="warm", moe_updates=1)
+  alg = trainer.blind_algorithm
+  parent = deepcopy(alg.save())
+  parent["completed_updates"] = 1875
+  parent["infos"] = {"env_state": {}}
+  alg.load(parent, MOE_TRANSITION, strict=True)
+  assert not alg.adapt_actor_normalizer and not alg.use_clipped_value_loss
+  assert not any(p.requires_grad for p in alg.blind_actor.parameters())
+  collect(trainer)
+  assert alg.storage.distribution_params is not None
+  assert not torch.equal(alg.storage.actions, alg.storage.distribution_params[0])
+  target = alg.storage.returns.double()
+  residual = alg.storage.values.double() - target
+  expected = 1 - residual.var(correction=0) / target.var(correction=0).clamp_min(1e-12)
+  metrics = alg.update()
+  assert metrics["critic_pre_ev"] == pytest.approx(float(expected))
+  assert metrics["critic_pre_mse"] == pytest.approx(float(residual.square().mean()))
+  assert alg.blind_critic.normalizer.count == 32
+  assert not alg.actor_optimizer.state and alg.polish_updates == 0
+  assert alg.lr_decay is None
+  assert alg.critic_optimizer.state[alg.value_parameters[0]]["step"] == 4
+  for key, value in alg.blind_actor.state_dict().items():
+    if key == "distribution.std_param":
+      assert torch.equal(value, torch.full_like(value, 0.15))
+    else:
+      assert torch.equal(value, parent["actor_state_dict"][key])
+  path = tmp_path / "warm.pt"
+  trainer.save_atomic(path, {})
+  trainer.env.close()
+  return path
+
+
+def test_moe_warm_resume_and_unclipped_value_loss(warm_checkpoint):
+  trainer = runner(
+    FULL_TASK, "moe-t1", moe_stage="warm", moe_updates=1, init_action_std=0.22
+  )
+  alg = trainer.blind_algorithm
+  trainer.load(str(warm_checkpoint), map_location=trainer.device)
+  assert (alg.blind_actor.distribution.std_param == 0.15).all()
+  collect(trainer)
+  # An almost perfect fit far from the old prediction isolates value clipping.
+  rows = next(alg.blocks())
+  with torch.no_grad():
+    value = alg.blind_critic(alg.storage.observations[:, rows])
+    alg.storage.values[:, rows] = value + 10
+    alg.storage.returns[:, rows] = value + 1
+  assert float(alg._critic_step(rows)) == pytest.approx(1.0)
+  trainer.env.close()
+
+
+def test_moe_warm_inherits_dagger_label_stats(synthetic_motion):  # noqa: F811
+  trainer = runner(FULL_TASK, "moe-t1", moe_stage="warm", moe_updates=1)
+  alg = trainer.blind_algorithm
+  parent = deepcopy(alg.save())
+  scale = torch.linspace(0.3, 1.7, 29, device=trainer.device)
+  parent["infos"] = {"ranks": [{"label_stats": {"std": scale, "count": 100}}]}
+  alg.load(parent, MOE_TRANSITION, strict=True)
+  stats = alg.save()["warm_stage_meta"]["label_stats"]
+  assert torch.equal(stats["std"], scale) and stats["count"] == 100
+  trainer.env.close()
+
+
+def test_moe_ppo_warm_critic_fresh_actor_and_rollback(warm_checkpoint):
+  trainer = runner(FULL_TASK, "moe-t1", moe_stage="ppo", moe_updates=20)
+  alg = trainer.blind_algorithm
+  trainer.load(str(warm_checkpoint), MOE_TRANSITION, map_location=trainer.device)
+  assert alg.lr_decay == (1876, 20, 3e-6, 1e-6)
+  assert alg.use_clipped_value_loss and not alg.adapt_actor_normalizer
+  assert not alg.actor_optimizer.state and len(alg.actor_optimizer.param_groups) == 1
+  assert alg.critic_optimizer.state[alg.value_parameters[0]]["step"] == 4
+  assert sum(p.numel() for p in alg.actor_parameters if p.requires_grad) == 5410618
+  assert all(p.requires_grad for p in alg.blind_actor.parameters())
+  collect(trainer)
+  assert alg.update()["accepted_epochs"] == 1
+  before = deepcopy(alg.blind_actor.state_dict())
+  adam = deepcopy(alg.actor_optimizer.state_dict()["state"])
+  std = alg.blind_actor.distribution.std_param
+
+  @torch.no_grad()
+  def out_of_bounds(*_):
+    std[0], std[1] = 0.05, 0.5
+
+  original_kl = alg._rollout_action_kl
+  projected = []
+
+  def check_projected():
+    projected.append(std.detach().clone())
+    return original_kl()
+
+  alg.actor_optimizer.register_step_post_hook(out_of_bounds)
+  alg._rollout_action_kl = check_projected
+  collect(trainer)
+  metrics = alg.update()
+  assert len(projected) == 2 and projected[0][0] == 0.12 and projected[0][1] == 0.30
+  assert metrics["std_bound_hits"] >= 8 and metrics["rejected_epochs"] == 1
+  assert metrics["proposed_kl"] > 0.020 and metrics["accepted_kl"] < 1e-6
+  torch.testing.assert_close(alg.blind_actor.state_dict(), before, atol=0, rtol=0)
+  torch.testing.assert_close(
+    alg.actor_optimizer.state_dict()["state"], adam, atol=0, rtol=0
+  )
+  alg.apply_lr_ceiling()
+  assert alg.learning_rate == alg.actor_lr_max == 1.5e-6
+  for streak in (2, 3):
+    collect(trainer)
+    result = alg.update()
+    assert result["zero_accept_streak"] == streak
+    assert result["learning_gate_failed"] == int(streak == 3)
+    assert alg.learning_rate == 1e-6
+  trainer.env.close()
+
+
+@pytest.mark.parametrize("inherited", [False, True])
+def test_moe_anchor_scale_calibration_cap_and_resume(warm_checkpoint, inherited):
+  trainer = runner(
+    FULL_TASK, "moe-t1", teacher_geometry=True, moe_stage="anchor", moe_updates=3
+  )
+  alg = trainer.blind_algorithm
+  warm = torch.load(warm_checkpoint, map_location=trainer.device, weights_only=True)
+  scale = torch.linspace(0.2, 2.0, 29, device=trainer.device)
+  if inherited:
+    warm["warm_stage_meta"]["label_stats"] = {"std": scale, "count": 100}
+  alg.load(warm, MOE_TRANSITION, strict=True)
+  teacher = BlindActor(BlindOptions("t0", True)).to(trainer.device).eval()
+  alg.anchor_teacher = teacher.requires_grad_(False)
+  calls = []
+  teacher.register_forward_hook(lambda _, inputs, y: calls.append(y))
+  assert "geometry" not in alg.data
+  assert all(p is not alg.blind_actor.distribution.std_param for p in alg.mean_params)
+  collect(trainer)
+  labels = torch.stack(calls)
+  assert alg.last_obs is not None and "geometry" not in alg.last_obs
+  assert torch.equal(labels, alg.anchor_labels) and not labels.requires_grad
+  if not inherited:
+    scale = labels.double().std(dim=(0, 1), correction=0).float()
+  ratios = []
+  original = alg._anchor_gradients
+
+  def record(rows, mean, policy):
+    loss, p, i, cosine = original(rows, mean, policy)
+    ratios.append(float(p / (i + 1e-8)))
+    return loss, p, i, cosine
+
+  alg._anchor_gradients = record
+  metrics = alg.update()
+  assert len(ratios) == 8
+  assert metrics["anchor_lambda0"] == pytest.approx(
+    min(16, 0.2 * statistics.median(ratios[:4]))
+  )
+  assert 0 < metrics["g_weighted_ratio_max"] <= 0.300001
+  assert alg.label_stats_source == ("checkpoint" if inherited else "first_rollout_t0")
+  torch.testing.assert_close(alg.label_stats["std"], scale, rtol=0, atol=0)
+  assert metrics["label_count"] == (100 if inherited else 32)
+  saved = deepcopy(alg.save())
+  alg.anchor_lambda0 = None
+  alg.label_stats.clear()
+  alg.polish_updates = 0
+  alg.actor_optimizer.state.clear()
+  alg.load(saved, None, strict=True)
+  assert alg.actor_optimizer.state and alg.polish_updates == 1
+  assert alg.anchor_weight_sched == pytest.approx(metrics["anchor_lambda0"] / 2)
+  assert torch.equal(alg.label_stats["std"], scale)
+  # Force the per-minibatch cap on the next rollout, independent of initialization.
+  alg.anchor_lambda0 = 1e6
+  collect(trainer)
+  capped = alg.update()
+  assert capped["anchor_cap_frac"] == 1.0
+  assert capped["g_weighted_ratio"] == pytest.approx(0.30, abs=1e-5)
+  assert len(ratios) == 12
+  assert alg.anchor_weight_sched == 0
+  calls.clear()
+  collect(trainer)
+  tail = alg.update()
+  assert not calls and len(ratios) == 12
+  assert tail["imitation_weight"] == tail["g_weighted_ratio"] == 0
+  trainer.env.close()
 
 
 @pytest.mark.parametrize("mode", ["short-control", "long"])
@@ -242,6 +470,10 @@ def distributed_worker(rank: int, url: str):
   )
   normalizer = FrozenRolloutNormalizer(2)
   data = torch.arange(12, dtype=torch.float64).reshape(6, 2) + 1e5
+  count, mean, _, variance = population_moments(data[:1] if rank == 0 else data[1:])
+  assert count == 6
+  torch.testing.assert_close(mean, data.mean(0))
+  torch.testing.assert_close(variance, data.var(0, correction=0))
   normalizer.accumulate(data[:1] if rank == 0 else data[1:])
   before = normalizer(data)
   assert torch.equal(before, normalizer(data))

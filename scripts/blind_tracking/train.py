@@ -1,7 +1,9 @@
 """Train the registered nine-clip G1 tracking arms on a fixed global budget."""
 
 import argparse
+import hashlib
 import json
+import math
 import os
 import subprocess
 import time
@@ -97,6 +99,16 @@ def parse_args() -> argparse.Namespace:
   parser.add_argument("--odometer", help="Frozen state from fit_odometer.py")
   parser.add_argument("--resume")
   parser.add_argument("--extra-updates", type=int)
+  parser.add_argument("--moe-stage", choices=("warm", "ppo", "anchor"))
+  parser.add_argument("--entropy-coef", type=float)
+  parser.add_argument("--init-action-std", type=float)
+  parser.add_argument("--action-std-min", type=float)
+  parser.add_argument("--action-std-max", type=float)
+  parser.add_argument("--anchor-grad-target", type=float, default=0.20)
+  parser.add_argument("--anchor-grad-cap", type=float, default=0.30)
+  parser.add_argument("--anchor-decay-frac", type=float, default=0.80)
+  parser.add_argument("--save-every", type=int)
+  parser.add_argument("--stop-on-stall", action="store_true")
   parser.add_argument("--freeze-actor-normalizer", action="store_true")
   parser.add_argument("--actor-lr", type=float)
   parser.add_argument("--actor-lr-max", type=float)
@@ -111,7 +123,6 @@ def parse_args() -> argparse.Namespace:
   parser.add_argument(
     "--staged-trunk-lr-scale",
     type=float,
-    default=0.1,
     help="Scale the staged PPO trunk learning rate, or use zero to keep it frozen.",
   )
   parser.add_argument("--mini-batches", type=int, choices=(4, 8), default=4)
@@ -120,9 +131,56 @@ def parse_args() -> argparse.Namespace:
   parser.add_argument("--steps", type=int)
   parser.add_argument("--iterations", type=int)
   args = parser.parse_args()
+  if args.moe_stage:
+    if (
+      args.arm != "moe-t1"
+      or args.recipe != "ppo"
+      or args.phase_jitter != "none"
+      or args.sampler != "uniform"
+      or not args.resume
+      or args.graft
+      or args.staged_trunk_lr_scale is not None
+      or args.iterations is not None
+    ):
+      parser.error(
+        "--moe-stage requires --arm moe-t1 --recipe ppo --phase-jitter none "
+        "--sampler uniform --resume PATH without graft or staged trunk scaling"
+      )
+    if (args.moe_stage == "anchor") != bool(args.teacher):
+      parser.error("Only --moe-stage anchor requires and accepts --teacher")
+    if args.moe_stage != "warm":
+      args.stop_on_stall = True
+      if (args.action_std_min or 0.12) >= (args.action_std_max or 0.30):
+        parser.error("Action std minimum must be below maximum")
+    if args.extra_updates is None:
+      # Only an interrupted same-stage run has a budget to resume.
+      manifest = checkpoint_path(args.resume).parent / "run_manifest.json"
+      if not manifest.is_file():
+        parser.error("Starting a new --moe-stage requires --extra-updates")
+      previous = json.loads(manifest.read_text())
+      if previous["options"].get("moe_stage") != args.moe_stage:
+        parser.error("Starting a new --moe-stage requires --extra-updates")
+      args.global_envs = previous["global_envs"]
+      args.steps = previous["rollout_steps"]
+      args.epochs = previous["epochs"]
+      args.mini_batches = previous["minibatches"]
+      if args.seed is None:
+        args.seed = previous["seed"]
+  if args.staged_trunk_lr_scale is None:
+    args.staged_trunk_lr_scale = 0.1
+  if args.entropy_coef is not None and not 0 <= args.entropy_coef < math.inf:
+    parser.error("--entropy-coef must be finite and nonnegative")
+  if not 0 < args.anchor_decay_frac <= 1:
+    parser.error("--anchor-decay-frac must be in (0, 1]")
+  if args.init_action_std is not None and args.moe_stage != "warm":
+    parser.error("--init-action-std requires --moe-stage warm")
+  if args.moe_stage not in ("ppo", "anchor") and (
+    args.action_std_min is not None or args.action_std_max is not None
+  ):
+    parser.error("Action std bounds require --moe-stage ppo or anchor")
   if args.t0_preview != "none" and args.arm != "t0":
     parser.error("--t0-preview is exclusive to --arm t0")
-  if args.actor_lr_end is not None and not args.extra_updates:
+  if args.actor_lr_end is not None and not (args.extra_updates or args.moe_stage):
     parser.error("--actor-lr-end requires --extra-updates")
   if args.extra_updates is not None and (
     not args.resume or args.iterations is not None or args.extra_updates < 1
@@ -133,16 +191,24 @@ def parse_args() -> argparse.Namespace:
   ):
     parser.error("episode jitter requires --arm moe-t1 --recipe oracle-dagger")
   if any(
-    v is not None and v <= 0
+    v is not None and not 0 < v < math.inf
     for v in (
       args.actor_lr,
       args.critic_lr,
       args.actor_lr_max,
       args.actor_lr_end,
       args.ppo_kl_limit,
+      args.init_action_std,
+      args.action_std_min,
+      args.action_std_max,
+      args.anchor_grad_target,
+      args.anchor_grad_cap,
+      args.save_every,
     )
   ):
-    parser.error("learning rates and the KL limit must be positive")
+    parser.error(
+      "Rates, KL limit, std, anchor gradients and save interval must be positive"
+    )
   blind = args.recipe == "blind-dagger"
   memory = args.arm.startswith("mem-")
   if args.graft_from and (args.resume or not args.graft):
@@ -210,6 +276,7 @@ def parse_args() -> argparse.Namespace:
   if (
     args.budget != "smoke"
     and not args.extra_updates
+    and not args.moe_stage
     and any((args.global_envs, args.steps, args.iterations))
   ):
     parser.error("geometry and iteration overrides are available for smoke runs")
@@ -358,7 +425,11 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
   torch.cuda.set_device(local_rank)
   device = f"cuda:{local_rank}"
   configure_torch_backends(allow_tf32=False)
-  seed = independent_seed(args.seed, rank, "simulator")
+  # B and C deliberately share all streams, independently of critic warmup.
+  stream = ""
+  if args.moe_stage:
+    stream = "warm/" if args.moe_stage == "warm" else "ppo/"
+  seed = independent_seed(args.seed, rank, stream + "simulator")
   staged = args.arm == "staged" and args.graft is None
   if staged and (iterations < 5 or iterations % 5):
     raise ValueError("Staged training needs a positive multiple of five updates")
@@ -366,7 +437,11 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
   if blind and iterations < 10:
     raise ValueError("blind-dagger needs at least ten updates for its three stages")
   has_supervision = (
-    blind or staged or args.recipe == "oracle-dagger" or args.arm == "t0-latent"
+    blind
+    or staged
+    or args.recipe == "oracle-dagger"
+    or args.arm == "t0-latent"
+    or args.moe_stage == "anchor"
   )
   if args.arm == "t0" and args.resume and args.t0_preview == "none":
     args.t0_preview = saved_preview(args.resume)
@@ -381,7 +456,7 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
   cfg.scene.num_envs = global_envs // world_size
   cfg.seed = seed
   command = cast(BlindTrackingMotionCfg, cfg.commands["motion"])
-  command.seed = independent_seed(args.seed, rank, "rsi")
+  command.seed = independent_seed(args.seed, rank, stream + "rsi")
   fingerprints = motion_digests(command.motion_file)
   checkpoint = checkpoint_path(args.resume) if args.resume else None
   prior = (
@@ -394,6 +469,19 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
     or prior["options"].get("memory_coverage_slots", 0) != args.memory_coverage_slots
   ):
     raise ValueError("Strict resume cannot change graft or coverage")
+  if prior and args.moe_stage:
+    if prior["seed"] != args.seed:
+      raise ValueError("MoE continuation must use the parent's seed")
+    if (
+      args.extra_updates
+      and args.moe_stage == "warm"
+      and (
+        prior["cli"]["recipe"] != "oracle-dagger"
+        or prior["cli"].get("phase_jitter", "none") != "none"
+        or prior["cli"]["sampler"] != "uniform"
+      )
+    ):
+      raise ValueError("Warmup needs a uniform zero-jitter MoE-T1 DAgger parent")
   memory = args.graft is not None or args.arm.startswith("mem-")
   reset_source = args.parent or args.graft_from
   reset_refine = "none"
@@ -425,7 +513,19 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
     ),
     blind_dagger=blind,
     blind_aux=args.blind_aux,
+    moe_stage=args.moe_stage,
+    moe_updates=(args.extra_updates or 0) if args.moe_stage else 0,
+    entropy_coef=args.entropy_coef,
+    init_action_std=args.init_action_std,
+    action_std_min=args.action_std_min,
+    action_std_max=args.action_std_max,
+    anchor_grad_target=args.anchor_grad_target,
+    anchor_grad_cap=args.anchor_grad_cap,
+    anchor_decay_frac=args.anchor_decay_frac,
   )
+  if prior and args.moe_stage and not args.extra_updates:
+    options = BlindOptions(**prior["options"])
+    iterations = prior["iterations"]
   origin = checkpoint or (checkpoint_path(args.graft_from) if args.graft_from else None)
   if origin is not None and args.arm in ("staged", "hier-time"):
     options.match_checkpoint_hierarchy(
@@ -444,7 +544,7 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
   wrapped = RslRlVecEnvWrapper(env)
   runner = BlindTrackingRunner(wrapped, asdict(runner_cfg), str(log_dir), device)
   alg = runner.blind_algorithm
-  alg.action_rng.manual_seed(independent_seed(args.seed, rank, "actions"))
+  alg.action_rng.manual_seed(independent_seed(args.seed, rank, stream + "actions"))
   sources = {}
   if args.odometer:
     alg.core.memory.odometer.load_state_dict(
@@ -458,7 +558,20 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
     sources["odometer"] = prior["odometer"]
   supervisor = None
   oracle = None
-  if has_supervision:
+  if args.moe_stage == "anchor":
+    with torch.random.fork_rng(devices=[local_rank]):
+      alg.anchor_teacher, sources["teacher"] = load_source(
+        args.teacher, "t0", args.task, device, fingerprints
+      )
+    if sources["teacher"]["seed"] != args.seed:
+      raise ValueError("MoE anchor needs the matching T0 seed")
+    if (
+      prior
+      and not args.extra_updates
+      and (prior["teacher"]["sha256"] != sources["teacher"]["sha256"])
+    ):
+      raise ValueError("Interrupted anchor resume changed T0")
+  elif has_supervision:
     teacher, sources["teacher"] = load_source(
       args.teacher, "t0", args.task, device, fingerprints
     )
@@ -535,7 +648,10 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
     }
     if args.extra_updates:
       iterations = start + args.extra_updates
-      alg.start_lr_decay(args.extra_updates)
+      if args.moe_stage == "warm":
+        alg.warm_stage_meta.update(sources["parent"])
+      elif not args.moe_stage:
+        alg.start_lr_decay(args.extra_updates)
       env.common_step_counter = 0
     elif load_cfg is None and "ranks" in info:
       if len(info["ranks"]) != world_size:
@@ -568,6 +684,8 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
       infos = {"ranks": ranks, "global_transitions": cost}
       if dagger_stage:
         runner.save_dagger_stage(log_dir / name, infos)
+      elif args.moe_stage:
+        runner.save_atomic(log_dir / name, infos)
       else:
         runner.save(str(log_dir / name), infos)
 
@@ -612,6 +730,15 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
     "metrics": [],
   }
   manifest_path = log_dir / "run_manifest.json"
+  if args.moe_stage:
+    manifest["stage_start"] = alg.moe_start
+    manifest["trainable_actor_parameters"] = sum(
+      p.numel() for p in alg.actor_parameters if p.requires_grad
+    )
+    for key in ("reference", "actor"):
+      manifest[f"initial_{key}_sha256"] = hashlib.sha256(
+        obs[key].cpu().numpy().tobytes()
+      ).hexdigest()
   writer = SummaryWriter(log_dir) if rank == 0 else None
   if rank == 0:
     write_manifest(manifest_path, manifest)
@@ -621,7 +748,9 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
   visits = torch.zeros((9, 3), device=device, dtype=torch.long)
   milestones = None
   start_sources = torch.empty((steps, env.num_envs), device=device, dtype=torch.long)
-  if options.full and (args.extra_updates or motion_term.events is not None):
+  if options.full and (
+    args.extra_updates or args.moe_stage or motion_term.events is not None
+  ):
     milestones = JumpEntries(find_jumps(motion_term.library), motion_term.slice_lengths)
     manifest["jump_entry_offsets"] = ENTRY_OFFSETS
   last_phase = None
@@ -660,7 +789,8 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
         obs, _ = wrapped.reset()
         alg.blind_actor.reset()
     last_phase = phase
-    alg.apply_lr_ceiling()
+    if args.moe_stage != "warm":
+      alg.apply_lr_ceiling()
     rollout_std = float(alg.blind_actor.distribution.std_param.detach().mean())
     initial_lr = alg.learning_rate
     t0 = time.perf_counter()
@@ -795,6 +925,14 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
         **scalars,
         **sampler_stats,
       }
+      if args.moe_stage:
+        record.update(
+          stage_update=iteration + 1 - alg.moe_start,
+          rollout_fail_rate=fails / transitions,
+          rollout_body_pos_error=pos_sum / max(pos_count, 1),
+        )
+        if args.moe_stage == "anchor":
+          manifest["label_stats_source"] = alg.label_stats_source
       manifest["metrics"].append(record)
       manifest["completed_updates"] = iteration + 1
       manifest["global_transitions"] = (
@@ -835,17 +973,36 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
         save("staged-dagger.pt")
       if phase == TrainingPhase.PPO and iteration + 1 == iterations * 4 // 5:
         save("staged-80pct.pt")
-    if args.extra_updates and iteration + 1 - start in (
+    if args.moe_stage:
+      step = iteration + 1 - alg.moe_start
+      milestone = args.moe_stage != "warm" and step in (
+        25,
+        50,
+        100,
+        125,
+        150,
+        200,
+        options.moe_updates,
+      )
+      if milestone or (args.save_every and step % args.save_every == 0):
+        prefix = "warm" if args.moe_stage == "warm" else "ppo"
+        save(f"{prefix}_{step}.pt")
+        if rank == 0:
+          write_manifest(manifest_path, manifest)
+    elif args.extra_updates and iteration + 1 - start in (
       args.extra_updates // 2,
       args.extra_updates,
     ):
       save(f"extra_{iteration + 1 - start}.pt")
-    elif (iteration + 1) % runner_cfg.save_interval == 0:
+    elif (iteration + 1) % (args.save_every or runner_cfg.save_interval) == 0:
       save(f"model_{iteration + 1}.pt")
     if rank == 0 and (
       (iteration + 1) % 25 == 0 or (iteration + 1) % runner_cfg.save_interval == 0
     ):
       write_manifest(manifest_path, manifest)
+    if args.stop_on_stall and scalars.get("learning_gate_failed"):
+      manifest["learning_gate_failed"] = 1
+      break
 
   if world_size > 1:
     dist.all_reduce(exposure)
@@ -856,8 +1013,11 @@ def run(args: argparse.Namespace, log_dir: Path) -> None:
       str(lag): count
       for lag, count in zip((0, 30, 100), visits.T.tolist(), strict=True)
     }
-  save("final.pt")
+  save("warm.pt" if args.moe_stage == "warm" else "final.pt")
   if rank == 0:
+    if args.moe_stage == "warm":
+      (log_dir / "final.pt").symlink_to("warm.pt")
+      manifest["warm_sha256"] = file_sha256(log_dir / "warm.pt")
     manifest["clip_exposure"] = dict(
       zip(
         ("transitions", "starts", "zero_starts", "failures", "ends", "timeouts"),
